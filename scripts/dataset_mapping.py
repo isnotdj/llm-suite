@@ -1,41 +1,83 @@
 """Resolve logical benchmark names without changing NAS files or directories."""
+from __future__ import annotations
+
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
 import shutil
 
 
-def read_mapping(filename=None):
+@dataclass(frozen=True)
+class MappingEntry:
+    name: str
+    path: Path | None
+    error: str | None = None
+
+    def checked_path(self):
+        if self.error is not None:
+            raise ValueError(self.error)
+        return self.path
+
+    def resolve(self, fallback=None):
+        path = self.checked_path()
+        if path is None:
+            path = fallback
+        if path is None:
+            raise ValueError(f'No path mapping for {self.name}')
+        return str(Path(path).resolve(strict=True))
+
+
+def read_entries(filename=None, *, names=None):
+    """Read the manifest once and keep both diagnostics and configured input locations."""
     filename = filename or os.environ.get('DATASET_MAP')
     if not filename:
-        return {}
+        return {name: MappingEntry(name, None) for name in names or ()}
     config = Path(filename).resolve(strict=True)
     value = json.loads(config.read_text())
-    if not isinstance(value, dict) or value.get('version') != 1:
+    if not isinstance(value, dict) or type(value.get('version')) is not int or value['version'] != 1:
         raise ValueError('Dataset mapping requires version: 1')
-    root = Path(value.get('root', '.'))
-    if not root.is_absolute():
-        root = config.parent / root
-    # Only compose paths here. An unused NAS root need not exist; resolve()
-    # checks and pins the final path for each selected dataset at launch.
-    entries = value.get('datasets')
-    if not isinstance(entries, dict):
+    root = value.get('root', '.')
+    if not isinstance(root, str) or '\0' in root:
+        raise ValueError('Dataset mapping root must be a path string')
+    root = config.parent / root
+    datasets = value.get('datasets')
+    if not isinstance(datasets, dict):
         raise ValueError('datasets must be an object of logical name -> path')
+    errors = value.get('resolution_errors', {})
+    if not isinstance(errors, dict) or not all(isinstance(v, str) for v in errors.values()):
+        raise ValueError('resolution_errors must map dataset names to diagnostics')
+
+    entries = {}
+    selected = dict.fromkeys((*datasets, *errors)) if names is None else names
+    for name in selected:
+        error = errors.get(name)
+        # Older manifests recorded the logical dataset rather than the language-specific key.
+        if error is None and name in ('followbench_en', 'followbench_zh'):
+            error = errors.get('followbench')
+        path = None
+        if name in datasets:
+            raw = datasets[name]
+            if name and isinstance(raw, str) and raw and '\0' not in raw:
+                path = root / raw
+            elif error is None:
+                error = f'Dataset mapping for {name} requires a nonempty path string without NUL'
+        entries[name] = MappingEntry(name, path, error)
+    return entries
+
+
+def read_mapping(filename=None, *, names=None):
+    """Return configured paths for consumers that need the plain path dictionary."""
     paths = {}
-    for name, path in entries.items():
-        if not isinstance(name, str) or not isinstance(path, str) or not path:
-            raise ValueError('Dataset names and paths must be nonempty strings')
-        target = Path(path)
-        paths[name] = target if target.is_absolute() else root / target
+    for name, entry in read_entries(filename, names=names).items():
+        path = entry.checked_path()
+        if path is not None:
+            paths[name] = path
     return paths
 
 
 def resolve(name, mappings, fallback=None):
-    path = mappings.get(name, fallback)
-    if path is None:
-        raise ValueError(f'No path mapping for {name}')
-    # Resolve at launch so a subsequent NAS current-pointer update cannot change this run.
-    return str(Path(path).resolve(strict=True))
+    return MappingEntry(name, mappings.get(name)).resolve(fallback)
 
 
 def working_copy(source, name):

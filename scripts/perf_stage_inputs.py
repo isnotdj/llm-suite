@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
 
+from perf_data import json_array_records
 from perf_resources import digest
 from run_inputs import check_output, restrict_run_readers
 
@@ -52,10 +53,28 @@ def validate_stage_input_options(name, opts):
             raise ValueError(f'{name}: use a local text HF dataset with a supported hf_name; external media requires single-run mode')
 
 
+def validate_sharegpt_media(path, roots):
+    for index, row in enumerate(json_array_records(path, use_float=False)):
+        if not isinstance(row, dict):
+            raise ValueError(f'{path}: row {index} must be a ShareGPT record')
+        for key in ('image', 'video'):
+            ref = row.get(key)
+            if not ref:
+                continue
+            if not isinstance(ref, str):
+                raise ValueError(f'{path}: row {index}: nonempty {key} must be a string path')
+            media = Path(ref.removeprefix('file://'))
+            if not media.is_absolute() or not any(
+                    media.is_relative_to(root) and media.resolve(strict=True).is_relative_to(root)
+                    for root in roots):
+                raise ValueError(f'{path}: row {index}: external {key} requires an absolute immutable snapshot path')
+
+
 def freeze_inputs(root, profiles, snapshots):
     dest = root/'inputs'
     dest.mkdir(mode=0o700)
     cached = {}
+    checked_sharegpt = set()
     resources = []
     bindings = {}
     roots = [Path(p).resolve(strict=True) for p in snapshots]
@@ -130,16 +149,9 @@ def freeze_inputs(root, profiles, snapshots):
         dataset = opts['dataset_name']
         if opts.get('dataset_path'):
             path = pin(opts['dataset_path'])
-            if dataset == 'sharegpt':
-                rows = json.loads(path.read_text())
-                for row in rows:
-                    for key in ('image', 'video'):
-                        ref = row.get(key)
-                        if isinstance(ref, str) and ref:
-                            media = Path(ref.removeprefix('file://'))
-                            if (not media.is_absolute() or not any(media.is_relative_to(p) and
-                                    media.resolve(strict=True).is_relative_to(p) for p in roots)):
-                                raise ValueError(f'{name}: external {key} requires an absolute immutable snapshot path')
+            if dataset == 'sharegpt' and path not in checked_sharegpt:
+                validate_sharegpt_media(path, roots)
+                checked_sharegpt.add(path)
             opts['dataset_path'] = str(path)
             bindings[name]['dataset_path'] = str(path.relative_to(root) if path.is_relative_to(root) else path)
     return dict(resources=resources, profiles=bindings,

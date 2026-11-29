@@ -1,5 +1,8 @@
 import argparse
 import json
+import os
+from contextlib import redirect_stderr
+from io import StringIO
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -14,6 +17,55 @@ from perf_bench_serve import connection_argv
 class UnifiedTests(unittest.TestCase):
     model = {'name':'default', 'base_url':'http://localhost:8000/v1'}
 
+    def test_invalid_credentials_stop_both_entries_before_dispatch(self):
+        import run_suite as worker
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, INVALID_KEY='synthetic-key-body\n'):
+            root = Path(tmp)
+            mapping = root/'map.json'
+            mapping.write_text(json.dumps(dict(version=1, datasets=dict(ceval=tmp))))
+            for grouped in (True, False):
+                for invalid_judge in (True, False):
+                    with self.subTest(grouped=grouped, invalid_judge=invalid_judge):
+                        valid = dict(self.model, api_key='valid')
+                        invalid = dict(self.model, api_key_env='INVALID_KEY')
+                        model, judge = (valid, invalid) if invalid_judge else (invalid, valid)
+                        options = dict(dataset_map=str(mapping), datasets=['ceval'])
+                        if grouped:
+                            config = dict(model=model, execution=dict(perf={}, accuracy=dict(options, judge=judge)))
+                        else:
+                            def standalone(role):
+                                item = dict(role)
+                                item['model'] = item.pop('name')
+                                return item
+                            config = dict(options, target=standalone(model), judge=standalone(judge))
+                        path, output = root/'config', root/'output'
+                        path.write_text(json.dumps(config))
+                        label = 'judge' if invalid_judge else ('model' if grouped else 'target')
+                        with patch.object(suite, 'inspect_performance', return_value=dict(inputs=[], public_flags=[])), patch.object(
+                                suite, 'invoke') as invoke, patch('run_suite.client') as client, self.assertRaisesRegex(
+                                ValueError, label + r'\.api_key_env') as error:
+                            if grouped:
+                                suite.execute(argparse.Namespace(config=path, output=output))
+                            else:
+                                with patch.object(sys, 'argv', ['eval-suite','--config',str(path),'--output',str(output)]):
+                                    worker.main()
+                        invoke.assert_not_called()
+                        client.assert_not_called()
+                        self.assertFalse(output.exists())
+                        self.assertNotIn('synthetic-key-body', str(error.exception))
+
+    def test_native_preflight_locates_worker_through_installed_cli_symlink(self):
+        worker = Path(suite.__file__).resolve().with_name('perf_bench_serve.py')
+        with TemporaryDirectory() as tmp:
+            entry = Path(tmp)/'vllm-suite'
+            entry.symlink_to(Path(suite.__file__).resolve())
+            def inspect(command, **kwargs):
+                self.assertEqual(Path(command[1]), worker)
+                os.write(int(command[2]), b'{"inputs": [], "public_flags": []}')
+                return suite.subprocess.CompletedProcess(command, 0)
+            with patch.object(suite, '__file__', str(entry)), patch.object(suite.subprocess, 'run', side_effect=inspect):
+                self.assertEqual(suite.inspect_performance({}), {'inputs': [], 'public_flags': []})
+
     def test_stage_defaults_and_verbatim_argv(self):
         conf, data = suite.performance({}, self.model)
         self.assertEqual(conf['stage'], 'all')
@@ -27,6 +79,85 @@ class UnifiedTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             suite.performance(dict(stage='single', profiles=[]), self.model)
 
+    def test_snapshot_redacts_header_continuations_in_every_profile(self):
+        conf, data = suite.performance(dict(bench=['--header', 'Shared=common-secret'],
+            profiles=[dict(name=name, bench=['Api-Key=private-' + name, '--seed', '7'])
+                      for name in ('first', 'second')]), self.model)
+        snapshot = suite.redact(dict(execution=dict(perf=conf)), {'--seed'})['execution']['perf']
+        self.assertEqual(snapshot['bench'][-2:], ['--header', '[REDACTED]'])
+        for profile in snapshot['profiles']:
+            self.assertEqual(profile['bench'], ['[REDACTED]', '--seed', '7'])
+        for profile in data['profiles']:
+            self.assertEqual(profile['bench'][0], 'Api-Key=private-' + profile['name'])
+
+    def test_preflight_rejects_invalid_headers_and_overlapping_profile_inputs_before_mkdir(self):
+        from types import SimpleNamespace
+        from perf_bench_serve import inspect_workloads
+        from test_perf_bench_serve import register
+
+        def add_cli_args(parser):
+            register(parser)
+            parser.add_argument('--tokenizer')
+
+        modules = {'vllm.utils': SimpleNamespace(FlexibleArgumentParser=argparse.ArgumentParser),
+                   'vllm.benchmarks': SimpleNamespace(serve=SimpleNamespace(add_cli_args=add_cli_args))}
+        with TemporaryDirectory() as tmp, patch.dict(sys.modules, modules), patch.object(
+                suite, 'inspect_performance', side_effect=inspect_workloads):
+            root = Path(tmp)
+            config = root/'conf.yaml'
+            data = root/'tokenizer'
+            data.mkdir()
+            cases = [
+                (dict(stage='single', bench=['--header', '--X-Key=private']), root/'bad', 'Invalid benchmark argument'),
+                (dict(stage='connectivity', bench=['--tokenizer'],
+                      profiles=[dict(name='test', bench=[str(data)])]), data, 'overlaps input'),
+            ]
+            for perf, output, message in cases:
+                config.write_text(json.dumps(dict(model=self.model, execution=dict(perf=perf))))
+                with self.subTest(perf=perf), self.assertRaisesRegex(ValueError, message):
+                    suite.execute(argparse.Namespace(config=config, output=output))
+            self.assertFalse((root/'bad').exists())
+            self.assertEqual(list(data.iterdir()), [])
+            conf, _ = suite.performance(dict(bench=['--random_output_len=7']), self.model)
+            self.assertTrue(all('--random-output-len' not in p['bench'] for p in conf['profiles']))
+
+    def test_random_length_precedence_per_profile(self):
+        parser = argparse.ArgumentParser()
+        parser.add_argument('--random-input-len', type=int)
+        parser.add_argument('--random-output-len', type=int)
+
+        def lengths(config):
+            _, data = suite.performance(config, self.model)
+            result = []
+            for profile in data['profiles']:
+                args, _ = parser.parse_known_args(data['bench'] + profile['bench'])
+                result.append((args.random_input_len, args.random_output_len))
+            return result
+
+        self.assertEqual(lengths({}), [(4096, 1536), (16384, 1536), (65536, 1536)])
+        for tokens in (['--random-output-len', '128'], ['--random-output-len=128'],
+                       ['--random-output-len=64', '--random-output-len', '128']):
+            with self.subTest(tokens=tokens):
+                self.assertEqual(lengths({'bench': tokens}), [(4096, 128), (16384, 128), (65536, 128)])
+        for tokens in (['--random-input-len', '1024'], ['--random-input-len=1024', '--random-output-len=128']):
+            with self.subTest(tokens=tokens), self.assertRaisesRegex(ValueError, 'profiles'):
+                lengths(dict(bench=tokens))
+        config = dict(bench=['--random-input-len=256', '--random-output-len=128'],
+                      profiles=[dict(name='inherit'), dict(name='override', bench=['--random-output-len=64'])])
+        self.assertEqual(lengths(config), [(256, 128), (256, 64)])
+
+    def test_implicit_profiles_require_effective_random_dataset(self):
+        for tokens in (['--dataset-name', 'sharegpt'], ['--dataset-name=random', '--dataset-name=hf']):
+            with self.subTest(tokens=tokens):
+                with self.assertRaisesRegex(ValueError, 'perf.profiles'):
+                    suite.performance(dict(bench=tokens), self.model)
+                _, explicit = suite.performance(dict(bench=tokens, profiles=[dict(name='data')]), self.model)
+                self.assertEqual(explicit['profiles'], [dict(name='data', bench=[])])
+                _, single = suite.performance(dict(stage='single', bench=tokens), self.model)
+                self.assertEqual(single['bench'][-len(tokens):], tokens)
+        _, data = suite.performance(dict(bench=['--dataset-name=hf', '--dataset-name', 'random']), self.model)
+        self.assertEqual([p['name'] for p in data['profiles']], ['4k', '16k', '64k'])
+
     def test_failure_barrier_and_unique_directories(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -38,7 +169,7 @@ class UnifiedTests(unittest.TestCase):
             config.write_text(json.dumps(dict(model=self.model, execution=dict(
                 perf={},accuracy=dict(dataset_map='map.json')))))
             args = argparse.Namespace(output=root/'out', config=config)
-            with patch('compass_runner.load_configs'), patch.object(suite,'invoke',return_value=1) as invoke:
+            with patch.object(suite, 'inspect_performance', return_value=dict(inputs=[], public_flags=[])), patch('compass_runner.load_configs'), patch.object(suite,'invoke',return_value=1) as invoke:
                 self.assertEqual(suite.execute(args),1)
                 self.assertEqual(suite.execute(args),1)
                 self.assertEqual(invoke.call_count,2)
@@ -49,6 +180,241 @@ class UnifiedTests(unittest.TestCase):
                 state = json.loads((run/'summary.json').read_text())
                 self.assertEqual(state['phases'], dict(perf='failed',accuracy='not_started'))
                 self.assertEqual(state['run_id'], run.name)
+
+    def test_accuracy_headers_resolve_per_role_without_snapshotting_values(self):
+        from run_suite import accuracy_headers, failure_details
+        with TemporaryDirectory() as tmp, patch.dict('os.environ', TARGET_ROUTE='private-target', JUDGE_ROUTE='private-judge'):
+            root = Path(tmp)
+            (root/'map.json').write_text(json.dumps(dict(version=1, datasets=dict(halluqa=str(root)))))
+            model = suite.role(dict(self.model, headers_env={'X-Route': 'TARGET_ROUTE'}))
+            conf, payload, _ = suite.accuracy(dict(datasets=['halluqa'], dataset_map='map.json',
+                judge=dict(self.model, headers_env={'X-Route': 'JUDGE_ROUTE'})), model, root)
+            _, perf = suite.performance({}, model)
+            self.assertEqual(perf['model_headers'], accuracy_headers(payload['target']))
+            self.assertEqual(accuracy_headers(payload['target']), {'X-Route': 'private-target'})
+            self.assertEqual(accuracy_headers(payload['judge']), {'X-Route': 'private-judge'})
+            self.assertNotIn('private-', repr((model, conf, payload)))
+            self.assertNotIn('private-', failure_details(ValueError('private-target/private-judge'), payload))
+            for invalid in ({'X': 'MISSING_EXAMPLE_HEADER'}, {'X': 'TARGET_ROUTE', 'x': 'JUDGE_ROUTE'},
+                            {'X Invalid': 'TARGET_ROUTE'}):
+                with self.assertRaises(ValueError):
+                    accuracy_headers({'headers_env': invalid})
+
+    def test_missing_one_dataset_reaches_accuracy_worker_only_when_continuing(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root/'map.json').write_text(json.dumps(dict(version=1, datasets=dict(
+                ceval='missing', financeiq='.'))))
+            value = dict(datasets=['ceval','financeiq'], dataset_map='map.json')
+            with patch('compass_runner.load_configs') as loader:
+                _, _, snapshot = suite.accuracy(value, self.model, root, before_perf=True)
+                loader.assert_not_called()
+                self.assertEqual(snapshot['financeiq']['path'], str(root.resolve()))
+                self.assertEqual(snapshot['ceval']['error']['type'], 'FileNotFoundError')
+                with self.assertRaises(FileNotFoundError):
+                    suite.accuracy(dict(value, continue_on_error=False), self.model, root, before_perf=True)
+
+    def test_looping_dataset_does_not_block_healthy_dataset(self):
+        import os
+        import run_suite as worker
+        with TemporaryDirectory() as tmp, patch.dict(os.environ):
+            root = Path(tmp).resolve()
+            data = root/'healthy'
+            data.mkdir()
+            loop = root/'loop'
+            loop.symlink_to(loop)
+            mapping = root/'map.json'
+            mapping.write_text(json.dumps(dict(version=1, datasets=dict(ceval='loop', financeiq='healthy'))))
+            model = dict(self.model, api_key='demo')
+            options = dict(datasets=['ceval','financeiq'], dataset_map=str(mapping))
+            config = root/'config.yaml'
+            config.write_text(json.dumps(dict(model=model, execution=dict(accuracy=options))))
+            def invoke(cmd, env):
+                with patch.object(sys, 'argv', cmd):
+                    return worker.main()
+            for grouped in (False, True):
+                with self.subTest(grouped=grouped):
+                    out = root/str(grouped)
+                    with patch('compass_runner.prepare', return_value=[]), patch(
+                            'compass_runner.execute', return_value=[]) as execute:
+                        if grouped:
+                            with patch.object(suite, 'invoke', side_effect=invoke):
+                                code = suite.execute(argparse.Namespace(output=out, config=config))
+                            summary, = out.glob('*/accuracy/summary.json')
+                        else:
+                            role = dict(model='default', base_url=model['base_url'], api_key='demo')
+                            standalone = root/'eval.json'
+                            standalone.write_text(json.dumps(dict(options, target=role, judge=role)))
+                            code = invoke(['eval-suite','--output',str(out),'--config',str(standalone)], {})
+                            summary, = out.glob('*/summary.json')
+                    self.assertEqual(code, 1)
+                    self.assertEqual(execute.call_count, 1)
+                    self.assertEqual(execute.call_args.args[0], 'financeiq')
+                    report = json.loads(summary.read_text())
+                    self.assertEqual(report['status']['financeiq'], 'complete')
+                    self.assertTrue(report['status']['ceval'].startswith('failed'))
+                    self.assertIn(str(loop), report['errors'][0]['detail'])
+                    self.assertEqual(report['setup']['dataset_paths'], {'financeiq': str(data)})
+
+    def test_missing_input_protects_physical_parent_before_output_creation(self):
+        import run_suite as worker
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            real = root/'real'
+            real.mkdir()
+            (root/'alias').symlink_to(real)
+            mapping = root/'map.json'
+            mapping.write_text(json.dumps(dict(version=1, datasets=dict(ceval='alias/missing'))))
+            out = real/'missing'/'out'
+            options = dict(dataset_map=str(mapping), datasets=['ceval'])
+            config = root/'config'
+            role = dict(model='mock', base_url='http://localhost/v1', api_key='mock')
+            config.write_text(json.dumps(dict(options, target=role, judge=role)))
+            with patch.object(sys, 'argv', ['eval-suite','--output',str(out),'--config',str(config)]):
+                with self.assertRaisesRegex(ValueError, 'overlaps input'):
+                    worker.main()
+            self.assertFalse(out.parent.exists())
+            config.write_text(json.dumps(dict(model=self.model, execution=dict(accuracy=options))))
+            with self.assertRaisesRegex(ValueError, 'overlaps input'):
+                suite.execute(argparse.Namespace(config=config, output=out))
+            self.assertFalse(out.parent.exists())
+
+    def test_replaying_archives_cannot_expand_the_dataset_selection(self):
+        import run_suite as worker
+
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, REPLAY_KEY='test'):
+            root = Path(tmp)
+            data = root/'data'
+            data.mkdir()
+            mapping = root/'map.json'
+            mapping.write_text(json.dumps(dict(version=1, datasets=dict(ceval='data', financeiq='data'))))
+            model = dict(self.model, api_key_env='REPLAY_KEY')
+            role = dict(model=model['name'], base_url=model['base_url'], api_key_env='REPLAY_KEY')
+
+            def invoke(cmd, env):
+                with patch.object(sys, 'argv', cmd):
+                    return worker.main()
+
+            for grouped in (False, True):
+                for names in (['ceval','financeiq'], ['ceval']):
+                    with self.subTest(grouped=grouped, names=names):
+                        base = root/f'{grouped}-{len(names)}'
+                        config = root/'config'
+                        accuracy = dict(datasets=names, options=dict(ceval=dict(limit=-1), financeiq=dict(limit=1)),
+                                        dataset_map=str(mapping))
+                        cfg = dict(model=model, execution=dict(accuracy=accuracy)) if grouped else dict(
+                            accuracy, target=role, judge=role)
+                        config.write_text(json.dumps(cfg))
+                        def run(path, output):
+                            if grouped:
+                                return suite.execute(argparse.Namespace(config=path, output=output))
+                            return invoke(['eval-suite','--config',str(path),'--output',str(output)], {})
+                        with patch.object(suite,'invoke',side_effect=invoke), patch(
+                                'compass_runner.prepare',return_value=[]), patch('compass_runner.execute',return_value=[]) as execute:
+                            self.assertEqual(run(config, base/'first'), 1)
+                            run_dir, = (base/'first').iterdir()
+                            first = run_dir/'accuracy' if grouped else run_dir
+                            original = json.loads((first/'summary.json').read_text())
+                            self.assertEqual(original['setup']['stages'], names)
+                            self.assertEqual(original['errors'][0]['dataset'], 'ceval')
+                            archive = run_dir/('effective-config.yaml' if grouped else 'config.json')
+                            saved = (suite.yaml.safe_load(archive.read_text())['execution']['accuracy'] if grouped
+                                     else json.loads(archive.read_text()))
+                            self.assertEqual(saved['datasets'], names[1:])
+                            execute.reset_mock()
+                            if names[1:]:
+                                self.assertEqual(run(archive, base/'second'), 0)
+                                self.assertEqual([c.args[0] for c in execute.call_args_list], ['financeiq'])
+                                self.assertEqual(saved['options']['financeiq'], {'limit':1})
+                            else:
+                                with self.assertRaisesRegex(ValueError, 'nonempty list'):
+                                    run(archive, base/'second')
+                                execute.assert_not_called()
+
+    def test_invalid_dataset_options_are_excluded_before_shared_serialization(self):
+        from datetime import date
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root/'map.json').write_text(json.dumps(dict(version=1, datasets=dict(ceval='.', financeiq='.'))))
+            valid = dict(limit=1)
+            for invalid, field in [(dict(limit=float('nan')), 'limit'), (dict(limit=date.today()), 'limit'),
+                                   (dict(subsets=[{}]), 'subsets'), ([], 'options')]:
+                with self.subTest(field=field, invalid=invalid):
+                    options = dict(ceval=invalid, financeiq=valid)
+                    conf, payload, plan = suite.accuracy(dict(datasets=['ceval','financeiq'],
+                        dataset_map='map.json', options=options), self.model, root)
+                    self.assertEqual(plan['ceval']['error']['field'], field)
+                    for obj in (conf, payload):
+                        self.assertEqual(obj['options'], {'financeiq': valid})
+                        json.dumps(obj, allow_nan=False)
+
+    @unittest.skipUnless(sys.platform.startswith('linux') and os.geteuid() == 0,
+                         'requires Linux with independent reader identities')
+    def test_new_accuracy_outputs_are_private_for_both_entries(self):
+        import subprocess
+        import run_suite as worker
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            root.chmod(0o755)
+            source = root/'input'
+            source.write_text('demo')
+            mapping = root/'map.json'
+            mapping.write_text(json.dumps(dict(version=1, datasets=dict(ceval='input'))))
+            role = dict(model='mock', base_url='http://localhost/v1', api_key='mock')
+            config = root/'config'
+            def invoke(cmd, env):
+                with patch.object(sys, 'argv', cmd):
+                    return worker.main()
+            def snapshot(*args):
+                source.chmod(0o600)
+                return {}
+            def prepare(*args):
+                return [dict(config={'abbr':'private'}, ids=[0], prompts=[[source.read_text()]], references=['A'])]
+            reader = ['setpriv','--reuid=65534','--regid=65534','--clear-groups','cat']
+            for grouped in (False, True):
+                source.chmod(0o644)
+                self.assertEqual(subprocess.check_output(reader+[str(source)]), b'demo')
+                out = root/str(grouped)
+                out.mkdir(mode=0o755)
+                with self.subTest(grouped=grouped), patch.object(worker,'setup_snapshot',side_effect=snapshot), \
+                     patch('compass_runner.prepare',side_effect=prepare), patch('compass_runner.execute',return_value=[]):
+                    if grouped:
+                        config.write_text(json.dumps(dict(model=dict(self.model,api_key='mock'),
+                            execution=dict(accuracy=dict(dataset_map=str(mapping))))))
+                        with patch.object(suite,'invoke',side_effect=invoke):
+                            self.assertEqual(suite.execute(argparse.Namespace(output=out,config=config)), 0)
+                    else:
+                        config.write_text(json.dumps(dict(datasets=['ceval'],dataset_map=str(mapping),
+                                                          target=role,judge=role)))
+                        self.assertEqual(invoke(['eval-suite','--output',str(out),'--config',str(config)],{}), 0)
+                    run, = out.rglob('inputs')
+                    self.assertEqual(run.parent.stat().st_mode & 0o777, 0o700)
+                    sample, = run.rglob('*.jsonl')
+                    self.assertIn('demo', sample.read_text())
+                    denied = subprocess.run(reader+[str(sample)], capture_output=True)
+                    self.assertNotEqual(denied.returncode, 0)
+                    self.assertIn(b'Permission denied', denied.stderr)
+
+    def test_inline_credentials_resolve_and_redact(self):
+        from run_suite import accuracy_headers, api_key, failure_details, public_role
+        model = suite.role(dict(self.model, api_key='private-key-target', headers={'X-Route': 'private-route'}))
+        judge = suite.role(dict(self.model, api_key='private-key', headers={'X-Route': 'judge-route'}), judge=True)
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root/'map.json').write_text(json.dumps(dict(version=1, datasets=dict(halluqa=str(root)))))
+            conf, payload, _ = suite.accuracy(dict(datasets=['halluqa'], dataset_map='map.json', judge=judge), model, root)
+        self.assertEqual(api_key(payload['target']), 'private-key-target')
+        self.assertEqual(accuracy_headers(payload['judge']), {'X-Route': 'judge-route'})
+        safe = suite.redact(dict(model=model, execution=dict(accuracy=conf)))
+        self.assertEqual(safe['model'], public_role(model))
+        self.assertEqual(safe['execution']['accuracy']['judge']['headers']['X-Route'], '[REDACTED]')
+        for secret in ('private-key', 'private-route', 'judge-route'):
+            self.assertNotIn(secret, str(safe))
+            self.assertNotIn(secret, failure_details(ValueError(secret), payload))
+        with self.assertRaises(ValueError):
+            api_key(dict(model, api_key_env='ANOTHER_KEY'))
+        with self.assertRaises(ValueError):
+            accuracy_headers(dict(model, headers_env={'x-route': 'ANOTHER_ROUTE'}))
 
     def test_missing_judge_rejected_before_execution(self):
         with self.assertRaisesRegex(ValueError, 'accuracy.judge'):
@@ -66,6 +432,17 @@ class UnifiedTests(unittest.TestCase):
                 self.assertEqual(args[args.index('--base-url')+1] + args[args.index('--endpoint')+1],
                                  url.rstrip('/') + '/chat/completions')
                 self.assertEqual(conf['slo'], {'ttft_ms':500, 'tpot_ms':50})
+
+    def test_malformed_yaml_diagnostic_omits_inline_credentials(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp)/'.vllm.conf'
+            for value in ('"marker-secret" stray', '!!int marker-secret'):
+                path.write_text(f'model:\n  api_key: {value}\n')
+                error = StringIO()
+                with patch.object(sys, 'argv', ['suite', '--config', str(path)]), redirect_stderr(error):
+                    self.assertEqual(suite.main(), 1)
+                self.assertRegex(error.getvalue(), r'invalid YAML .*line 2, column [0-9]+')
+                self.assertNotIn('marker-secret', error.getvalue())
 
     def test_duplicate_yaml_keys_rejected_with_line(self):
         for text, line in [('execution: {}\nexecution: {}',2),
@@ -97,7 +474,7 @@ class UnifiedTests(unittest.TestCase):
                     self.assertEqual(path.parent.name, cmd[cmd.index('--group-id')+1])
                     self.assertEqual(read_mapping(path), {'ceval':a})
                 return 0
-            with patch('compass_runner.load_configs'), patch.object(suite,'invoke',side_effect=invoke):
+            with patch.object(suite, 'inspect_performance', return_value=dict(inputs=[], public_flags=[])), patch('compass_runner.load_configs'), patch.object(suite,'invoke',side_effect=invoke):
                 self.assertEqual(suite.execute(argparse.Namespace(output=root/'out', config=config)), 0)
 
     def test_connection_and_detail_flags_are_resolved_per_workload(self):

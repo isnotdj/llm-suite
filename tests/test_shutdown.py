@@ -24,6 +24,11 @@ class Tests(unittest.TestCase):
             config={'target':{'model':'t','base_url':'http://t/v1','api_key_env':'T'},
                     'judge':{'model':'j','base_url':'http://j/v1','api_key_env':'J'},
                     'datasets':['halluqa','ceval','followbench']}
+            (root/'inputs').mkdir()
+            mapping = root/'map.json'
+            mapping.write_text(json.dumps(dict(version=1, datasets=dict.fromkeys(
+                ('ceval', 'halluqa', 'followbench_en'), 'inputs'))))
+            config['dataset_map'] = str(mapping)
             (root/'config.json').write_text(json.dumps(config))
             harness=root/'harness.py'
             harness.write_text('''import sys,os
@@ -33,9 +38,6 @@ import run_suite as s
 import compass_runner as c
 c.prepare=lambda *args: []
 root=Path(sys.argv[2])
-(root/'inputs').mkdir()
-s.read_mapping=lambda *args: {'ceval':str(root/'inputs'),'halluqa':str(root/'inputs'),'followbench_en':str(root/'inputs')}
-s.preflight=lambda *args,**kwargs: {'ceval':str(root/'inputs'),'halluqa':str(root/'inputs'),'followbench_en':str(root/'inputs')}
 def stage(name,tasks,config,folder,mappings):
     import json
     import run_journal

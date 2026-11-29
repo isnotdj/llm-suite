@@ -3,13 +3,14 @@
 import argparse
 import asyncio
 import json
-import os
 from uuid import UUID
 from pathlib import Path
 import signal
 import sys
 from contextlib import ExitStack, contextmanager
+from model_http import bench_secrets, redact_values
 from run_journal import atomic_json
+from run_inputs import diagnostic
 from perf_report_jobs import rebuild_reports, error_detail, output_lock
 
 
@@ -33,7 +34,7 @@ def report_signals(config=None):
             if received is None:
                 raise
             # An I/O error during unwinding must not replace the signal.
-            print(f'Report cleanup after {received} failed: {error_detail(exc, config)}', file=sys.stderr)
+            diagnostic(f'Report cleanup after {received} failed: {error_detail(exc, config)}')
             raise KeyboardInterrupt(received) from exc
 
 
@@ -58,7 +59,7 @@ def main(argv=None):
         except KeyboardInterrupt:
             return 130
         except Exception as exc:
-            print(f'Report generation failed: {exc}',file=sys.stderr)
+            diagnostic(f'Report generation failed: {exc}')
             return 1
     if args.config is None: parser.error('--config is required unless --report-only is used')
     root = args.output.resolve()
@@ -80,7 +81,7 @@ def main(argv=None):
                 inputs.append(raw['dataset'].get('path'))
         root = create_run(root, inputs, group_id=args.group_id, phase='perf', existing_group=args.existing_group)
     except (OSError, ValueError) as exc:
-        print(f'Cannot start performance run: {exc}',file=sys.stderr)
+        diagnostic(f'Cannot start performance run: {exc}')
         return 1
     with output_lock(root):
         return _run(args,root,interrupted,raw)
@@ -93,6 +94,7 @@ def _run(args,root,interrupted,raw):
     signal.signal(signal.SIGTERM,interrupted)
     try:
         code = 1
+        failure_message = None
         try:
             if 'vllm_bench_serve' not in raw:
                 raise ValueError('Live benchmarks now require official vLLM 0.11.0. Migrate to perf.example.json and the native-bench image; use --report-only for historical runs.')
@@ -113,24 +115,21 @@ def _run(args,root,interrupted,raw):
         except Exception as exc:
             detail = error_detail(exc,config)
             if summary.get('mode') in ('native_stages', 'vllm_bench_serve'):
-                values = [os.environ.get('OPENAI_API_KEY')]
                 native_blocks = [raw.get('vllm_bench_serve')]
                 if isinstance(raw.get('profiles'), list):
                     native_blocks.extend(p.get('vllm_bench_serve') for p in raw['profiles'] if isinstance(p, dict))
-                for block in native_blocks:
-                    if isinstance(block,dict) and isinstance(block.get('header'),list):
-                        values.extend(h.partition('=')[2] for h in block['header'] if isinstance(h,str))
-                for value in values:
-                    if value:
-                        detail = detail.replace(value,'[REDACTED]')
+                detail = redact_values(detail, bench_secrets(*native_blocks))
             if summary.get('traffic_status') == 'running': summary['traffic_status'] = 'failed'
             summary['overall_status']='failed'
             summary['errors'].append({'type':type(exc).__name__,'detail':detail})
             if summary.get('mode') == 'native_stages':
                 save_run_error(root, summary, summary['errors'][-1])
-            print(f'Performance run failed: {detail}',file=sys.stderr)
+            failure_message = f'Performance run failed: {detail}'
         try:
-            return _finish_summary(root, summary, code)
+            code = _finish_summary(root, summary, code)
+            if failure_message:
+                diagnostic(failure_message)
+            return code
         except KeyboardInterrupt:
             summary['overall_status'] = 'interrupted'
             if summary.get('mode') == 'native_stages':
@@ -148,7 +147,7 @@ def save_run_error(root, summary, error):
     try:
         atomic_json(root/'run-error.json', record)
     except OSError as exc:
-        print(f'Cannot record run error ({record["operation"]}): {exc}', file=sys.stderr)
+        diagnostic(f'Cannot record run error ({record["operation"]}): {exc}')
 
 
 def _finish_summary(root, summary, code):
@@ -159,7 +158,7 @@ def _finish_summary(root, summary, code):
             derived = publish_reports(root)
             return code or int(derived['overall_status'] != 'complete')
         except (ValueError, OSError) as exc:
-            print(f'Cannot publish stage reports: {exc}', file=sys.stderr)
+            diagnostic(f'Cannot publish stage reports: {exc}')
             if not (root/'run-error.json').exists():
                 save_run_error(root, dict(run_id=summary.get('run_id'), operation='publish_reports', overall_status='failed'),
                                dict(type=type(exc).__name__, detail=str(exc)))
@@ -167,7 +166,7 @@ def _finish_summary(root, summary, code):
     try:
         atomic_json(path, summary)
     except OSError as exc:
-        print(f'Cannot write {path}: {exc}', file=sys.stderr)
+        diagnostic(f'Cannot write {path}: {exc}')
         return 130 if code == 130 else 1
     return code
 

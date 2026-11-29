@@ -45,7 +45,7 @@ def atomic_json(path, value):
     fd = os.open(temporary,os.O_WRONLY | os.O_CREAT | os.O_EXCL,
                  0o600 if original is not None else 0o666)
     try:
-        with os.fdopen(fd,'w',encoding='utf-8') as output:
+        with os.fdopen(fd,'w',encoding='utf-8',errors='backslashreplace') as output:
             json.dump(value,output,indent=2,ensure_ascii=False,allow_nan=False)
             output.write('\n')
         if original is not None:
@@ -53,6 +53,10 @@ def atomic_json(path, value):
         temporary.replace(path)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+class JournalWriteError(OSError):
+    """A shared run checkpoint could not be committed."""
 
 
 class RunJournal:
@@ -68,20 +72,28 @@ class RunJournal:
 
     def flush(self):
         self.data['updated_at'] = datetime.now(timezone.utc).isoformat()
-        atomic_json(self.root/'summary.json',self.data)
+        self.write('summary.json', self.data)
+
+    def write(self, name, data):
+        try:
+            atomic_json(self.root/name, data)
+        except OSError as exc:
+            raise JournalWriteError(f'{self.root/name}: {exc}') from exc
 
     def checkpoint(self, phase, dataset=None, setup=None):
         self.data.update(phase=phase, active_dataset=dataset)
         if setup is not None:
             self.data['setup'] = setup
-            atomic_json(self.root/'setup.json', setup)
+            self.write('setup.json', setup)
         self.flush()
 
-    def error(self, exc, detail, *, flush=True):
+    def error(self, exc, detail, *, flush=True, error_type=None, field=None, reason=None):
         if self.last_error is exc: return
         self.last_error = exc
         self.data['errors'].append(dict(phase=self.data['phase'],
-            dataset=self.data['active_dataset'], type=type(exc).__name__, detail=detail))
+            dataset=self.data['active_dataset'], type=error_type or type(exc).__name__, detail=detail))
+        if field is not None:
+            self.data['errors'][-1].update(field=field, reason=reason)
         if flush:
             self.flush()
 
@@ -103,13 +115,13 @@ class RunJournal:
     def merge_metrics(self, name, rows):
         # Replace this dataset's committed results, so retries/interruption cannot duplicate rows.
         normalized = [r if isinstance(r,dict) else dict(zip(
-            ('framework','dataset','metric','value','source'),r)) for r in rows]
+            ('framework','dataset','metric','value','source','scoring_protocol'),r)) for r in rows]
         self.data['metrics'] = [r for r in self.data['metrics'] if r.get('run_dataset') != name]
         self.data['metrics'].extend(dict(r,run_dataset=name) for r in normalized)
 
-    def record(self, name, rows, error=None):
+    def record(self, name, rows, error=None, *, error_type=None):
         self.merge_metrics(name, rows)
-        self.data['status'][name] = 'failed: '+type(error).__name__ if error else 'complete'
+        self.data['status'][name] = 'failed: '+(error_type or type(error).__name__) if error is not None else 'complete'
         self.data['active_dataset'] = None
         self.flush()
 

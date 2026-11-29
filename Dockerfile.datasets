@@ -1,0 +1,50 @@
+# Build on the locally built suite image. Supply the three named input contexts
+# documented in README.md. COPY only the supported dataset paths.
+ARG SUITE_IMAGE=vllm-suite:latest
+FROM ${SUITE_IMAGE}
+
+COPY --from=accuracy-data /ceval-exam/dev/ /nas/ceval-exam/dev/
+COPY --from=accuracy-data /ceval-exam/val/ /nas/ceval-exam/val/
+COPY --from=accuracy-data /ceval-exam/test/ /nas/ceval-exam/test/
+COPY --from=accuracy-data /logiqa-zh/zh_train.txt /logiqa-zh/zh_eval.txt /logiqa-zh/zh_test.txt /nas/logiqa-zh/
+COPY --from=accuracy-data /mathbench_v1/ /nas/mathbench_v1/
+COPY --from=accuracy-data /cmrc2018/cmrc2018_dev.json /nas/cmrc2018/
+COPY --from=accuracy-data /longbench/data/ /nas/longbench/data/
+COPY --from=accuracy-data /finsafetybench/FinsafetyBenchmark.csv /nas/finsafetybench/
+COPY --from=accuracy-data /financeiq/dev/ /nas/financeiq/dev/
+COPY --from=accuracy-data /financeiq/test/ /nas/financeiq/test/
+
+ENV DATASET_MAP=/opt/evaluation/dataset-map.default.json
+
+# Use temporary storage for validation outputs so they do not enter the image.
+RUN --network=none --mount=type=tmpfs,target=/tmp \
+    python -c "import json; from pathlib import Path; p=Path('/opt/evaluation/suite.example.json'); c=json.loads(p.read_text()); c.pop('dataset_map', None); p.write_text(json.dumps(c, indent=2))" \
+    && eval-suite --config /opt/evaluation/suite.example.json --output /tmp/check --validate-only \
+    && jq '.datasets = ["followbench"] | .followbench.language = "zh"' /opt/evaluation/suite.example.json > /tmp/followbench-zh.json \
+    && eval-suite --config /tmp/followbench-zh.json --output /tmp/check --validate-only
+
+COPY --from=tokenizer-data /deepseek-v4.1-flash-1017/ /opt/tokenizers/deepseek-v4.1-flash-1017/
+COPY --from=tokenizer-data /qwen3.8-flash-next/ /opt/tokenizers/qwen3.8-flash-next/
+COPY --from=tokenizer-data /glm-5.3-flash/ /opt/tokenizers/glm-5.3-flash/
+COPY scripts/prepare_fat_tokenizers.py /opt/evaluation/scripts/
+RUN --network=none --mount=type=tmpfs,target=/tmp \
+    find /opt/tokenizers -type d -exec chmod 0755 {} + \
+    && find /opt/tokenizers -type f -exec chmod 0644 {} + \
+    && python /opt/evaluation/scripts/prepare_fat_tokenizers.py --verify-prepared /opt/tokenizers \
+    && setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp HF_HOME=/tmp/huggingface HF_HUB_OFFLINE=1 /opt/native-bench/bin/python -c "from transformers import AutoTokenizer; paths=['deepseek-v4.1-flash-1017','qwen3.8-flash-next','glm-5.3-flash']; tokenizers=[AutoTokenizer.from_pretrained('/opt/tokenizers/'+p,local_files_only=True,trust_remote_code=False) for p in paths]; assert all(t.encode('hello') and t.apply_chat_template([{'role':'user','content':'hello'}],tokenize=False,add_generation_prompt=True) for t in tokenizers)"
+
+COPY --from=perf-data /sharegpt/sharegpt.json /nas/perf-data/sharegpt/
+COPY scripts/check_fat_perf_data.py scripts/perf_stage_inputs.py scripts/perf_data.py /opt/evaluation/scripts/
+# Sample each workload with the same adapter and tokenizer as the offline smoke run.
+RUN --network=none --mount=type=tmpfs,target=/tmp \
+    export HF_HOME=/tmp/huggingface HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 \
+    && /opt/native-bench/bin/python /opt/evaluation/scripts/check_fat_perf_data.py sharegpt
+
+COPY --from=perf-data /instructcoder/train.json /nas/perf-data/instructcoder/
+RUN --network=none --mount=type=tmpfs,target=/tmp \
+    HF_HOME=/tmp/huggingface HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 \
+    /opt/native-bench/bin/python /opt/evaluation/scripts/check_fat_perf_data.py instructcoder
+
+COPY README.md /opt/evaluation/
+COPY docs/ /opt/evaluation/docs/
+COPY workspace/example/.vllm.conf /workspace/example/.vllm.conf

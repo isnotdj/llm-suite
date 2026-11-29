@@ -395,8 +395,10 @@ class Streaming(unittest.IsolatedAsyncioTestCase):
             transport=Transport(c,Tokenizer(),session)
             with tempfile.TemporaryDirectory() as d:
                 result=await load(transport,[{'id':'1','input_tokens':7,'messages':[{'role':'user','content':'test'}]}],
-                    1,.12,.12,0,c,Path(d),'bad-usage',c['slo'])
-                self.assertGreater(result['metrics']['requests'],1)
+                    1,.12,.12,0,c,Path(d),'bad-usage',c['slo'],request_limit=2)
+                self.assertEqual(result['metrics']['requests'],2)
+                rows = [json.loads(line) for line in (Path(d)/'bad-usage.requests.jsonl').read_text().splitlines()]
+                self.assertEqual([row['error_kind'] for row in rows], ['protocol', 'protocol'])
                 self.assertEqual(result['metrics']['completed'],0)
                 self.assertEqual(result['metrics']['output_tokens_per_second'],0)
 

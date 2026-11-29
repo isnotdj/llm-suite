@@ -1,11 +1,12 @@
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).parents[1]/'scripts'))
-from evaluation_contracts import follow_groups, validate_metrics, hallu_records, fin_rating, reference_answer
+from evaluation_contracts import follow_groups, validate_metrics, hallu_records, reference_answer
 from run_inputs import freeze_tasks, iter_inputs
 from run_journal import RunJournal
 import run_suite as suite
@@ -45,17 +46,6 @@ class Tests(unittest.TestCase):
             with self.subTest(answers=answers),self.assertRaises(ValueError):
                 hallu_records([{**base,**answers}])
 
-    def test_fin_final_rating_not_example(self):
-        for text,expected in [('Rating: [[1]]',1),('Reasoning\nRating: [[10]]',10),
-                              ('Example: [[1]]\nRating: [[7]]',7),
-                              ('<think>Rating: [[2]]</think>\nRating: [[9]]',9)]:
-            self.assertEqual(fin_rating(text),expected)
-        for text in ['Example: [[1]]\nRating: [[11]]','Example: [[10]]\nRating: [[0]]',
-                     'Rating: [[1]]\nRating: [[9]]','[[1]]','Rating: [[1.0]]',
-                     'Rating: [[5]]\nActually invalid','<think>Rating: [[1]]',
-                     'Rating: [[-1]]','Rating: [[01]]','Rating: [[11]]']:
-            with self.subTest(text=text),self.assertRaises(ValueError):fin_rating(text)
-
     def test_reference_answer_contracts(self):
         for name,value in [('ceval','E'),('financeiq',''),('cmrc2018',['']),('cmrc2018',[None])]:
             with self.assertRaises(ValueError):reference_answer(name,value)
@@ -84,6 +74,72 @@ class Tests(unittest.TestCase):
             self.assertEqual(report['errors'][0]['phase'],'path_resolution')
             self.assertEqual(report['errors'][0]['type'],'FileNotFoundError')
             self.assertTrue((next((root/'out').iterdir())/'setup.json').exists())
+
+    def test_alias_removed_after_planning_and_surrogate_options_are_local(self):
+        import os
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ):
+            root = Path(tmp).resolve()
+            data = root/'data'
+            data.mkdir()
+            alias = root/'alias'
+            alias.symlink_to(data)
+            missing = root/'removed'
+            missing.mkdir()
+            names = ['financeiq','mathbench','ceval']
+            mapping = root/'map'
+            mapping.write_text(json.dumps(dict(version=1, datasets=dict(ceval='alias',financeiq='data',
+                                                                         mathbench='removed'))))
+            cfg = root/'config'
+            role = dict(model='mock', base_url='http://localhost/v1', api_key='mock')
+            options = dict(financeiq=dict(subsets=[chr(0xd800)]))
+            cfg.write_text(json.dumps(dict(datasets=names, target=role, judge=role,
+                                           options=options, dataset_map=str(mapping))))
+            original = suite.setup_snapshot
+            def rotate(*args):
+                alias.unlink()
+                missing.rmdir()
+                return original(*args)
+            def prepare(name, path, opts, on_error):
+                if name == 'financeiq':
+                    raise ValueError(opts['subsets'][0])
+                self.assertEqual((name, Path(path)), ('ceval', data))
+                return []
+            with patch.object(sys,'argv',['eval-suite','--config',str(cfg),'--output',str(root/'out')]), \
+                 patch.object(suite,'setup_snapshot',side_effect=rotate), \
+                 patch.object(compass,'prepare',side_effect=prepare), patch.object(compass,'execute',return_value=[]):
+                self.assertEqual(suite.main(), 1)
+            run, = (root/'out').iterdir()
+            report = json.loads((run/'summary.json').read_text())
+            self.assertEqual(run.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(report['setup']['opencompass']['options'], options)
+            self.assertEqual(report['status']['ceval'], 'complete')
+            self.assertEqual(report['status']['mathbench'], 'failed: FileNotFoundError')
+            self.assertEqual(report['status']['financeiq'], 'failed: ValueError')
+
+    def test_root_checkpoint_failure_stops_following_datasets(self):
+        import run_journal
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = root/'data'
+            data.mkdir()
+            role = dict(model='mock', base_url='http://localhost/v1', api_key='mock')
+            cfg = root/'config'
+            cfg.write_text(json.dumps(dict(datasets=['ceval','financeiq'],target=role,judge=role)))
+            original = run_journal.atomic_json
+            def fail(path, value):
+                if path.name == 'summary.json' and value['status']['ceval'] == 'running':
+                    raise OSError(28, 'disk full')
+                original(path, value)
+            manifest = Path(tmp)/'map.json'
+            manifest.write_text(json.dumps(dict(version=1, datasets=dict(ceval=data,financeiq=data)), default=str))
+            with patch.object(sys,'argv',['suite','--config',str(cfg),'--output',str(root/'out')]), \
+                 patch.dict(os.environ, DATASET_MAP=str(manifest)), \
+                 patch.object(compass,'prepare',return_value=[]), patch.object(compass,'execute') as execute, \
+                 patch.object(run_journal,'atomic_json',side_effect=fail):
+                self.assertEqual(suite.cli(), 1)
+            execute.assert_not_called()
+            report = json.loads(next((root/'out').glob('*/summary.json')).read_text())
+            self.assertEqual(report['status']['financeiq'], 'pending')
 
     def test_invalid_scores_never_complete(self):
         for result in [{'HSR':200},{'HSR':float('nan')},{'en/content_csl/CSL':6},{'HSR':-1}]:
@@ -121,9 +177,11 @@ class Tests(unittest.TestCase):
                 return mkdir(path,*args,**kwargs)
             def prepare(*args):
                 return [dict(config={'abbr':'one'},ids=[0],prompts=[[{'role':'user','content':'q'}]],references=['A'])]
+            manifest = Path(tmp)/'map.json'
+            manifest.write_text(json.dumps(dict(version=1, datasets={'ceval':str(root/'inputs'),'financeiq':str(root/'inputs')}), default=str))
             with patch.object(sys,'argv',['suite','--config',str(file),'--output',str(output)]), \
                  patch.dict(suite.os.environ,{'T':'test','J':'test'}), \
-                 patch.object(suite,'read_mapping',return_value={'ceval':str(root/'inputs'),'financeiq':str(root/'inputs')}), \
+                 patch.dict(os.environ, DATASET_MAP=str(manifest)), \
                  patch.object(suite,'setup_snapshot',return_value={}), \
                  patch.object(compass,'prepare',side_effect=prepare), \
                  patch.object(compass,'execute',return_value=[]), patch.object(Path,'mkdir',interrupt):
@@ -133,7 +191,7 @@ class Tests(unittest.TestCase):
             self.assertEqual(report['status']['ceval'],'complete')
             self.assertEqual(report['status']['financeiq'],'not_run')
 
-    def test_unwritable_failure_record_stops_run_after_workers_finish(self):
+    def test_dataset_write_error_continues_after_workers_finish(self):
         from threading import Event, Timer
         from eval_concurrency import write_records
         from contextlib import redirect_stderr
@@ -160,6 +218,8 @@ class Tests(unittest.TestCase):
                 return {'id': i}
 
             def execute(name, tasks, config, folder, mappings):
+                if name == 'financeiq':
+                    return []
                 self.assertEqual(name, 'ceval')
                 suite.save(folder/'metrics.partial.json', [['OpenCompass','ceval/A','accuracy',75,'A/metrics.json']])
                 (folder/'samples.failure.json').mkdir()
@@ -173,9 +233,11 @@ class Tests(unittest.TestCase):
 
             stderr = StringIO()
             output = root/'output'
+            manifest = Path(tmp)/'map.json'
+            manifest.write_text(json.dumps(dict(version=1, datasets=dict.fromkeys(config['datasets'],str(inputs))), default=str))
             with (patch.object(sys, 'argv', ['suite','--config',str(file),'--output',str(output)]),
                   patch.dict(suite.os.environ, TEST_TOKEN='dummy'),
-                  patch.object(suite, 'read_mapping', return_value=dict.fromkeys(config['datasets'],str(inputs))),
+                  patch.dict(os.environ, DATASET_MAP=str(manifest)),
                   patch.object(suite, 'setup_snapshot', return_value={}),
                   patch.object(compass, 'prepare', return_value=[]),
                   patch.object(compass, 'execute', side_effect=execute),
@@ -183,10 +245,10 @@ class Tests(unittest.TestCase):
                 self.assertEqual(suite.cli(), 1)
             summary = json.loads((next(output.iterdir())/'summary.json').read_text())
             self.assertEqual(summary['overall_status'], 'failed')
-            self.assertEqual(summary['status']['financeiq'], 'not_run')
+            self.assertEqual(summary['status']['financeiq'], 'complete')
             self.assertEqual([(m['dataset'],m['value']) for m in summary['metrics']], [('ceval/A',75)])
-            self.assertIn('original request error', stderr.getvalue())
-            self.assertIn('IsADirectoryError', stderr.getvalue())
+            self.assertIn('original request error', summary['errors'][0]['detail'])
+            self.assertIn('IsADirectoryError', summary['errors'][0]['detail'])
 
     def test_followbench_child_exit_policy(self):
         from contextlib import redirect_stderr
@@ -194,8 +256,8 @@ class Tests(unittest.TestCase):
         for keep_going, failure, expected in (
             (True, "ValueError('invalid score')", 'complete'),
             (False, "ValueError('invalid score')", 'not_run'),
-            (True, "OSError(28, 'disk full')", 'not_run'),
-            (True, "RuntimeError('broken scorer')", 'not_run'),
+            (True, "OSError(28, 'disk full')", 'complete'),
+            (True, "RuntimeError('broken scorer')", 'complete'),
         ):
             with self.subTest(keep_going=keep_going, failure=failure), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp).resolve()
@@ -204,6 +266,7 @@ class Tests(unittest.TestCase):
                               continue_on_error=keep_going)
                 (root/'config.json').write_text(json.dumps(config))
                 scorer = root/'eval.py'
+                (root/'gpt4_based_evaluation.py').touch()
                 scorer.write_text('raise '+failure)
                 calls = []
                 def execute(name,tasks,config,folder,mappings):
@@ -213,9 +276,11 @@ class Tests(unittest.TestCase):
                     return []
                 data = root/'inputs'
                 data.mkdir()
+                manifest = Path(tmp)/'map.json'
+                manifest.write_text(json.dumps(dict(version=1, datasets={'followbench_en':str(data),'ceval':str(data)}), default=str))
                 with (patch.object(sys,'argv',['suite','--config',str(root/'config.json'),'--output',str(root/'out')]),
                       patch.dict(suite.os.environ, TEST_TOKEN='dummy'),
-                      patch.object(suite,'read_mapping',return_value={'followbench_en':str(data),'ceval':str(data)}),
+                      patch.dict(os.environ, DATASET_MAP=str(manifest)),
                       patch.object(suite,'setup_snapshot',return_value={}),
                       patch.object(compass,'prepare',return_value=[]),
                       patch.object(compass,'execute',side_effect=execute), redirect_stderr(StringIO())):
@@ -230,7 +295,9 @@ class Tests(unittest.TestCase):
             config={'datasets':['ceval'],'target':{'model':'t','base_url':'http://t/v1','api_key_env':'T'},
                     'judge':{'model':'j','base_url':'http://j/v1','api_key_env':'J'}}
             file=root/'config.json';file.write_text(json.dumps(config))
-            with patch.object(sys,'argv',['suite','--config',str(file),'--output',str(root/'out'),'--validate-only']),patch.object(suite,'read_mapping',return_value={'ceval':str(root/'inputs')}),patch.object(compass,'prepare',side_effect=ValueError('bad data')):
+            manifest = Path(tmp)/'map.json'
+            manifest.write_text(json.dumps(dict(version=1, datasets={'ceval':str(root/'inputs')}), default=str))
+            with patch.object(sys,'argv',['suite','--config',str(file),'--output',str(root/'out'),'--validate-only']),patch.dict(os.environ, DATASET_MAP=str(manifest)),patch.object(compass,'prepare',side_effect=ValueError('bad data')):
                 with self.assertRaises(ValueError):suite.main()
             report=json.loads((next((root/'out').iterdir())/'summary.json').read_text())
             self.assertEqual(report['overall_status'],'failed')
@@ -249,9 +316,11 @@ class Tests(unittest.TestCase):
             def prepare(name,*args):
                 if name=='financeiq':raise ValueError('bad data secret-token')
                 return [dict(config={'abbr':'one'},ids=[0],prompts=[[dict(role='user',content='q')]],references=['A'])]
+            manifest = Path(tmp)/'map.json'
+            manifest.write_text(json.dumps(dict(version=1, datasets={'ceval':str(root/'inputs'),'financeiq':str(root/'inputs')}), default=str))
             with patch.object(sys,'argv',['suite','--config',str(file),'--output',str(root/'out'),'--validate-only']), \
                  patch.dict(suite.os.environ,{'T':'secret-token'}), \
-                 patch.object(suite,'read_mapping',return_value={'ceval':str(root/'inputs'),'financeiq':str(root/'inputs')}), \
+                 patch.dict(os.environ, DATASET_MAP=str(manifest)), \
                  patch.object(compass,'prepare',side_effect=prepare):
                 with self.assertRaises(ValueError):suite.main()
             raw=(next((root/'out').iterdir())/'summary.json').read_text();report=json.loads(raw)

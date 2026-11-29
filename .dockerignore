@@ -20,3 +20,6 @@
 !dataset-map.default.json
 !docs/examples/
 !docs/examples/vllm.full.conf
+!workspace/
+!workspace/example/
+!workspace/example/.vllm.conf

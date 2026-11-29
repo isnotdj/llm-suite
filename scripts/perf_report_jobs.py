@@ -414,7 +414,7 @@ def output_lock(root):
 def rebuild_reports(root):
     root = Path(root).resolve(strict=True)
     setup = root/'setup.json'
-    if setup.is_file() and _read_json(_inside(root, 'setup.json')).get('schema') in ('native_stages_v1', 'native_stages_v2', 'native_stages_v3', 'native_stages_v4'):
+    if setup.is_file() and _read_json(_inside(root, 'setup.json')).get('schema') in ('native_stages_v1', 'native_stages_v2', 'native_stages_v3', 'native_stages_v4', 'native_stages_v5'):
         from perf_native_stages import publish_reports
         with output_lock(root):
             publish_reports(root)

@@ -10,6 +10,8 @@ import json
 import os
 import time
 from dataclasses import asdict
+from yarl import URL
+from model_http import model_post
 from perf_vendor.endpoint_request_func import RequestFuncInput, RequestFuncOutput, async_request_openai_chat_completions
 
 
@@ -90,13 +92,17 @@ class ObservedContext:
 
 
 class ObservedSession:
-    def __init__(self, session, observation): self.session, self.observation = session, observation
-    def post(self, **kwargs): return ObservedContext(self.session.post(**kwargs), self.observation)
+    def __init__(self, session, observation, origin):
+        self.session, self.observation, self.origin = session, observation, origin
+
+    def post(self, **kwargs):
+        return ObservedContext(model_post(self.session, origin=self.origin, **kwargs), self.observation)
 
 
 class Transport:
     def __init__(self, config, tokenizer, session):
         self.config, self.tokenizer, self.session = config, tokenizer, session
+        self.origin = URL(config['target']['base_url']).origin()
 
     async def __call__(self, sample):
         c, target = self.config, self.config['target']
@@ -111,7 +117,7 @@ class Transport:
                         **({'chat_template': self.tokenizer.chat_template} if c.get('chat_template') else {}),
                         'temperature':target.get('temperature',0)})
         started = time.perf_counter()
-        task = asyncio.create_task(async_request_openai_chat_completions(inp, ObservedSession(self.session,observation)))
+        task = asyncio.create_task(async_request_openai_chat_completions(inp, ObservedSession(self.session, observation, self.origin)))
         try:
             while not task.done():
                 now = time.perf_counter()

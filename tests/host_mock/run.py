@@ -25,7 +25,12 @@ def make_tokenizer(path):
     raw.pre_tokenizer = pre_tokenizers.Split('', behavior='isolated')
     raw.decoder = decoders.Fuse()
     tokenizer = PreTrainedTokenizerFast(tokenizer_object=raw, unk_token='[UNK]')
-    tokenizer.chat_template = "{% for message in messages %}{{ message['role'] + ':' + message['content'] + ';' }}{% endfor %}{% if add_generation_prompt %}{{ 'assistant:' }}{% endif %}"
+    tokenizer.chat_template = (
+        "{% for message in messages %}{{ message.role }}:"
+        "{% if message.content is string %}{{ message.content }}"
+        "{% else %}{% for part in message.content %}{{ part.text }}{% endfor %}{% endif %};"
+        "{% endfor %}{% if add_generation_prompt %}assistant:{% endif %}"
+    )
     tokenizer.save_pretrained(path)
     return tokenizer
 
@@ -51,7 +56,9 @@ def main():
         server = subprocess.Popen([sys.executable,'-m','uvicorn','server:app','--app-dir',str(Path(__file__).parent),
                                    '--host','127.0.0.1','--port',str(port),'--log-level','warning'],env=env,stdout=log,stderr=log)
         try:
-            for _ in range(100):
+            # Importing torch and transformers under amd64 emulation can take over a minute.
+            deadline = time.monotonic() + 180
+            while time.monotonic() < deadline:
                 try:
                     with urllib.request.urlopen(base+'/health',timeout=1): break
                 except OSError:

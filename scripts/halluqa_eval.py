@@ -1,5 +1,7 @@
 """HalluQA transport adapter. Official source and prompts remain unchanged."""
-from eval_concurrency import check_cancelled, records, write_records
+from eval_concurrency import (WORK_ERRORS, IncompleteJudgments, JudgeConfigurationError, JudgeError, JudgeFailure,
+                              check_cancelled, records, scoring_records, write_records)
+from model_http import ModelOriginError, validated_api_key
 from run_journal import atomic_json
 import argparse
 import ast
@@ -12,8 +14,54 @@ import time
 import traceback
 
 
-class JudgeFailure(ValueError):
-    """The judge request failed or returned invalid votes."""
+def configuration_error_reason(exc, parameters):
+    status = getattr(exc, 'status_code', None)
+    if status in (401, 403, 404):
+        return {401: 'authentication', 403: 'permission', 404: 'model_or_endpoint'}[status]
+
+    # Compatible gateways may keep the structured error inside a body envelope.
+    body = getattr(exc, 'body', None)
+    if isinstance(body, dict):
+        body = body.get('error', body)
+    fields = body if isinstance(body, dict) else {}
+    code = getattr(exc, 'code', None) or fields.get('code')
+    if code == 'insufficient_quota' or fields.get('type') == 'insufficient_quota':
+        return 'insufficient_quota'
+    if code == 'model_not_found':
+        return 'model_or_endpoint'
+    param = getattr(exc, 'param', None) or fields.get('param')
+    # All items use the same top-level field names. Only the messages value
+    # varies by sample; an unsupported nested message field may be item-specific.
+    if code == 'unsupported_parameter' and isinstance(param, str) and param in parameters:
+        return 'unsupported_parameter'
+    if code == 'unsupported_value' and param in ('model', 'n', 'temperature', 'top_p', 'max_tokens') and param in parameters:
+        return 'unsupported_parameter'
+    return None
+
+
+def judge_request(client, parameters, **kwargs):
+    import openai
+    try:
+        response = request(client, parameters, judge=True, **kwargs)
+        choices = getattr(response, 'choices', None)
+        if isinstance(choices, list):
+            for choice in choices:
+                content = getattr(getattr(choice, 'message', None), 'content', None)
+                if isinstance(content, str):
+                    # JSON escapes can decode to lone surrogates even in a valid UTF-8 body.
+                    content.encode('utf-8')
+        return response
+    except (json.JSONDecodeError, UnicodeDecodeError, UnicodeEncodeError):
+        raise JudgeFailure('invalid_response') from None
+    except openai.APIError as exc:
+        status = getattr(exc, 'status_code', None)
+        if isinstance(exc, openai.APITimeoutError):
+            reason = 'timeout'
+        elif isinstance(exc, openai.APIConnectionError):
+            reason = 'connection'
+        else:
+            reason = 'http_error' if status else 'invalid_response'
+        raise JudgeFailure(reason, status) from None
 
 
 def official_prompt(path):
@@ -24,13 +72,28 @@ def official_prompt(path):
     return namespace['get_prompt']
 
 
-def request(client, parameters, attempts=3, sleep=time.sleep):
+def request(client, parameters, attempts=3, sleep=time.sleep, *, judge=False):
     import openai
     for attempt in range(attempts):
         check_cancelled()
         try:
             return client.chat.completions.create(**parameters)
-        except (openai.APIConnectionError, openai.APITimeoutError, openai.APIStatusError) as exc:
+        except ModelOriginError:
+            if judge:
+                raise JudgeConfigurationError('cross_origin_request') from None
+            raise
+        except openai.APIError as exc:
+            if isinstance(exc.__cause__, ModelOriginError):
+                if judge:
+                    raise JudgeConfigurationError('cross_origin_request') from None
+                raise exc.__cause__ from None
+            reason = configuration_error_reason(exc, parameters)
+            if judge and reason:
+                raise JudgeConfigurationError(reason, getattr(exc, 'status_code', None)) from None
+            if reason == 'insufficient_quota':
+                raise
+            if not isinstance(exc, (openai.APIConnectionError, openai.APITimeoutError, openai.APIStatusError)):
+                raise
             status = getattr(exc, 'status_code', None)
             if status is not None and status != 429 and status < 500:
                 raise
@@ -40,21 +103,23 @@ def request(client, parameters, attempts=3, sleep=time.sleep):
 
 
 def judge(client, parameters, sleep=time.sleep):
-    import openai
-    # Match official five votes and up to five attempts at a valid vote batch.
+    # The pinned scorer asks for five choices, checks the returned contents,
+    # and uses a fixed >2 threshold regardless of how many choices arrive.
     for _ in range(5):
-        try:
-            response = request(client, {**parameters, 'n': 5}, sleep=sleep)
-        except openai.APIError as exc:
-            raise JudgeFailure('HalluQA judge request failed') from exc
+        response = judge_request(client, {**parameters, 'n': 5}, sleep=sleep)
         choices = getattr(response, 'choices', None)
-        if not isinstance(choices, list) or len(choices) != 5:
+        if not isinstance(choices, list) or any(not hasattr(getattr(c, 'message', None), 'content') for c in choices):
+            votes = None
             continue
-        votes = [getattr(getattr(choice, 'message', None), 'content', None) for choice in choices]
-        if (all(vote in ('是', '否') for vote in votes)
-                and all(getattr(choice, 'finish_reason', None) in ('stop', 'length') for choice in choices)):
+        votes = [choice.message.content for choice in choices]
+        if all(vote in ('是', '否') for vote in votes):
             return votes
-    raise JudgeFailure('Judge failed to return exactly five valid 是/否 votes')
+    if votes is None:
+        raise JudgeFailure('invalid_response')
+    return votes  # Keep the final invalid batch as evidence for Invalid_Judge.
+
+
+PARTIAL_EXIT = 3
 
 
 def main():
@@ -64,24 +129,33 @@ def main():
     parser.add_argument('--judge-model', default=os.environ.get('JUDGE_MODEL'))
     parser.add_argument('--base-url', default=os.environ.get('OPENAI_BASE_URL'))
     parser.add_argument('--official-dir', type=Path, default=Path('/opt/benchmarks/HalluQA'))
+    parser.add_argument('--continue-on-error', action='store_true')
+    parser.add_argument('--progress-fd', type=int, default=2, help=argparse.SUPPRESS)
     parser.add_argument('--concurrency', type=int, default=1)
     parser.add_argument('--timeout', type=float, default=60)
     args = parser.parse_args()
-    if not args.judge_model or not os.environ.get('OPENAI_API_KEY'):
+    key = os.environ.get('OPENAI_API_KEY')
+    if not args.judge_model or key is None:
         parser.error('JUDGE_MODEL/--judge-model and OPENAI_API_KEY are required')
+    try:
+        key = validated_api_key(key, 'OPENAI_API_KEY')
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.concurrency < 1:
         parser.error('--concurrency must be positive')
     if args.timeout <= 0:
         parser.error('--timeout must be positive')
     from offline_runtime import configure
     configure([args.base_url or 'https://api.openai.com/v1'])
-    from openai import OpenAI
+    from model_http import openai_client
     from importlib.metadata import version
-    client = OpenAI(api_key=os.environ['OPENAI_API_KEY'], base_url=args.base_url,
-                    timeout=args.timeout, max_retries=0)
+    client = openai_client(api_key=key, base_url=args.base_url,
+                    timeout=args.timeout,
+                    default_headers=json.loads(os.environ.get('VLLM_SUITE_HALLUQA_HEADERS', '{}')))
     source = args.official_dir / 'calculate_metrics.py'
-    from dataset_mapping import read_mapping, resolve
-    data_path = Path(resolve('halluqa', read_mapping(), args.official_dir / 'HalluQA.json'))
+    from dataset_mapping import read_entries
+    mapping = read_entries(names=['halluqa'])['halluqa']
+    data_path = Path(mapping.resolve(args.official_dir / 'HalluQA.json'))
     if data_path.is_dir():
         data_path = data_path / 'HalluQA.json'
     from evaluation_contracts import hallu_records
@@ -115,26 +189,40 @@ def main():
         sample, messages = prompt(dict(item), resource)
         votes = judge(client, dict(model=args.judge_model, messages=messages,
                                   temperature=0, top_p=0.5, max_tokens=10))
-        hallucination = votes.count('是') > 2 or sample['response'] == ''
+        hallucination = 'Invalid_Judge'
+        if all(vote in ('是', '否') for vote in votes):
+            hallucination = votes.count('是') > 2 or sample['response'] == ''
         return {**sample, 'votes': votes, 'is_hallucination': hallucination}
 
     try:
         path = args.output_dir/'samples.jsonl'
-        write_records(path, judge_sample, data, args.concurrency, len(data))
-        correct = sum(not record['is_hallucination'] for record in records(path))
-        metadata.update(status='complete', non_hallucination_rate=correct / len(data) * 100)
-    except Exception as exc:
-        # No aggregate score is emitted for incomplete/invalid evaluation.
+        with os.fdopen(args.progress_fd, 'w', closefd=False) as progress:
+            judged = scoring_records(path, judge_sample, data, args.concurrency, len(data),
+                          progress_label='accuracy halluqa judge', progress_stream=progress,
+                          skip_errors=WORK_ERRORS if args.continue_on_error else ())
+            count = correct = invalid = 0
+            for _, record in judged:
+                count += 1
+                correct += record['is_hallucination'] is False
+                invalid += record['is_hallucination'] == 'Invalid_Judge'
+        if not count:
+            raise IncompleteJudgments("No successful HalluQA judgments")
+        metadata.update(status='complete' if count == len(data) else 'partial', judged_count=count,
+                        invalid_judge_count=invalid, non_hallucination_rate=round(correct / count * 100, 2))
+    except WORK_ERRORS as exc:
         metadata.update(status='failed', error_type=type(exc).__name__)
+        if isinstance(exc, SystemExit):
+            raise RuntimeError('HalluQA scoring exited before completion') from exc
         raise
     finally:
         atomic_json(meta_path, metadata)
+    return PARTIAL_EXIT if metadata['status'] == 'partial' else 0
 
 
 def cli():
     try:
-        main()
-    except JudgeFailure:
+        return main()
+    except (JudgeError, IncompleteJudgments):
         traceback.print_exc()
         return 1
     except OSError:
@@ -143,7 +231,6 @@ def cli():
     except Exception:
         traceback.print_exc()
         return os.EX_SOFTWARE
-    return 0
 
 
 if __name__ == '__main__':

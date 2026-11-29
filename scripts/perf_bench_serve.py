@@ -1,18 +1,62 @@
 """Run JSON-configured benchmarks with the pinned upstream serving CLI."""
 import argparse
 import hashlib
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from importlib.metadata import PackageNotFoundError, version
 import json
 import math
 import os
+import sys
 from datetime import datetime
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import urlsplit
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 
+from model_http import bench_headers, bench_secrets, parse_base_url, redact_values
 from perf_resources import artifact_signature
 from run_journal import atomic_json
+from run_inputs import ProgressStream
+
+
+class BenchmarkArgumentError(ValueError):
+    """A parser diagnostic containing only known option names."""
+
+
+class BenchmarkArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        # argparse diagnostics interpolate raw argv, which can contain credentials.
+        for flag in self._option_string_actions:
+            if message.startswith(f'argument {flag}:'):
+                raise BenchmarkArgumentError(f'Invalid benchmark argument {flag}') from None
+        raise BenchmarkArgumentError('Invalid benchmark arguments; check option names and argument grouping') from None
+
+
+def canonical_option(token):
+    # vLLM accepts underscores in the option name. Values and nested JSON keys are literal.
+    if not token.startswith('--'):
+        return token
+    name, equals, value = token.partition('=')
+    base, dot, nested = name.partition('.')
+    return base.replace('_', '-') + dot + nested + equals + value
+
+
+def benchmark_parser(serve, *, cli=False):
+    parser_type = BenchmarkArgumentParser
+    if cli:
+        from vllm.utils import FlexibleArgumentParser
+
+        class NativeArgumentParser(FlexibleArgumentParser):
+            error = BenchmarkArgumentParser.error
+
+            def add_argument(self, *flags, **kwargs):
+                if '--header' in flags:
+                    kwargs['action'] = 'extend'  # Common and profile headers share the ordered CLI.
+                return super().add_argument(*flags, **kwargs)
+
+        parser_type = NativeArgumentParser
+    parser = parser_type(prog='vllm bench serve', allow_abbrev=False)
+    serve.add_cli_args(parser)
+    return parser
 
 
 def parse_options(parser, options):
@@ -23,8 +67,8 @@ def parse_options(parser, options):
                   for flag in action.option_strings if flag.startswith('--') and flag != '--help'}
     supplied = {}
     for key, value in options.items():
-        if key == 'seed' and (type(value) is not int or not 0 <= value < 2**32):
-            raise ValueError('vllm_bench_serve.seed must be an integer in [0, 4294967295]')
+        if key == 'seed' and type(value) is not int:
+            raise ValueError('vllm_bench_serve.seed must be a JSON integer')
         flag = '--' + key.replace('_', '-')
         if flag not in registered:
             raise ValueError(f'Unknown vllm_bench_serve option: {key}')
@@ -64,40 +108,58 @@ def connection_argv(api_url, argv):
     """Apply model defaults to one complete workload, keeping explicit CLI options last."""
     flags = {token.partition('=')[0] for token in argv}
     api_url = api_url.rstrip('/')
-    base = api_url.removesuffix('/v1')
+    path = urlsplit(api_url).path
+    base = api_url[:-3] if path.endswith('/v1') else api_url
     if flags & {'--host', '--port'}:
         if '--base-url' in flags:
             raise ValueError('Choose either --base-url or --host/--port for a benchmark workload')
-        return ['--endpoint', urlsplit(api_url).path + '/chat/completions', *argv]
+        return ['--endpoint', path + '/chat/completions', *argv]
     defaults = ['--endpoint', api_url[len(base):] + '/chat/completions']
     if '--base-url' not in flags:
         defaults.extend(['--base-url', base])
     return defaults + argv
 
 
-def prepare_argv_config(raw):
+def prepare_argv_config(raw, *, public_flags=None):
     """Parse each complete argv with the installed official parser, before creating outputs."""
     from vllm.benchmarks import serve
     from perf_native_stages import options
 
-    parser = argparse.ArgumentParser(prog='vllm bench serve', allow_abbrev=False)
-    serve.add_cli_args(parser)
+    parser = benchmark_parser(serve, cli=True)
+    if public_flags is not None:
+        public_flags.update(set(parser._option_string_actions) -
+                            {'--header', '--metadata', '--base-url', '--endpoint', '--host'})
     base = raw.pop('bench')
     model_api_url = raw.pop('model_api_url', None)
 
+    model_headers = raw.pop('model_headers', None)
+    if model_headers is None:
+        model_headers = {}
+    if not isinstance(model_headers, dict):
+        raise ValueError('model_headers must be a header mapping')
     def parse(argv, staged):
+        argv = [canonical_option(token) for token in argv]
+        # The suite owns configuration loading. Only serving options may enter this parser.
+        if '--config' in argv or any(token in ('-h', '--help') or token.startswith('--help=') for token in argv):
+            raise ValueError('Expected benchmark serving options')
         if model_api_url is not None:
             argv = connection_argv(model_api_url, argv)
         if staged:
             options({token.partition('=')[0][2:]: True for token in argv if token.startswith('--')})
         try:
             namespace = parser.parse_args(argv)
-        except SystemExit as exc:
-            raise ValueError('Invalid benchmark arguments') from exc
+        except BenchmarkArgumentError:
+            raise
+        except (ValueError, IndexError, TypeError, SystemExit):
+            raise BenchmarkArgumentError('Invalid benchmark arguments') from None
+        entries = [f'{name}={value}' for name, value in model_headers.items()]
+        headers = bench_headers(entries + (namespace.header or []))
+        if headers:
+            namespace.header = [f'{name}={value}' for name, value in headers.items()]
         # Only expose the fields used by stage planning, input binding and redaction.
         fields = ('model', 'tokenizer', 'dataset_path', 'dataset_name', 'header', 'lora_modules',
                   'prefix_repetition_num_prefixes', 'percentile_metrics', 'metric_percentiles',
-                  'backend', 'endpoint', 'endpoint_type', 'random_batch_size', 'trust_remote_code', 'hf_name')
+                  'trust_remote_code', 'hf_name')
         return {**{k: getattr(namespace, k) for k in fields if getattr(namespace, k, None) is not None},
                 '_namespace': namespace}
 
@@ -115,10 +177,139 @@ def result_metrics(result):
 def count_checksum(summary):
     # Compact official output omits output_lens. Bind observed counts to this result and round.
     payload = [summary['run_id'], summary['sequence'], summary['artifact_signatures']['result'], summary['requests']]
+    if 'setup_signature' in summary:
+        payload.append(summary['setup_signature'])
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
-def run_native(raw, root, stage, validate_only, summary, *, measured_count=None):
+def export_manifest_checksum(summary):
+    payload = [summary.get('count_sha256'), summary.get('export_files')]
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def prepare_benchmark_address(args):
+    """Set the service root used by vLLM for both measured and profiler requests."""
+    from yarl import URL
+    if args.base_url is None and '/' in args.host:
+        raise ValueError('--host must contain only the hostname or bracketed IPv6 address')
+    base = args.base_url if args.base_url is not None else f'http://{args.host}:{args.port}'
+    # v0.11 concatenates strings and checks for a literal lowercase https://
+    # when creating its TLS connector. Pass the validated spelling to vLLM.
+    base = parse_base_url(base, 'Benchmark base URL').geturl().rstrip('/')
+    if not args.endpoint.startswith('/') or args.endpoint.startswith('//'):
+        raise ValueError('--endpoint must be a path starting with a single slash')
+    if '?' in args.endpoint or '#' in args.endpoint:
+        raise ValueError('--endpoint must be a path without a query or fragment (vLLM 0.11.0)')
+    try:
+        origin = URL(base).origin()
+        destination = URL(base + args.endpoint).origin()
+    except ValueError:
+        raise ValueError('Invalid benchmark base URL or endpoint') from None
+    if origin.scheme not in ('http', 'https') or destination != origin:
+        raise ValueError('Benchmark endpoint must use the configured HTTP(S) origin')
+    args.base_url = base
+    return origin
+
+
+def validate_request_mode(args, *, staged):
+    # v0.11 selects both the embeddings handler and metrics from the full URL.
+    url = args.base_url + args.endpoint
+    embeddings = url.endswith('/v1/embeddings')
+    if staged and (embeddings or args.backend == 'openai-embeddings'):
+        raise ValueError('Staged benchmarks require generation requests; use single-run mode for embeddings')
+    if args.request_id_prefix and (not args.request_id_prefix.isascii() or
+                                   not args.request_id_prefix.isprintable() or args.request_id_prefix[0] == ' '):
+        raise ValueError('--request-id-prefix must form a printable ASCII header without leading whitespace')
+    num_prompts = getattr(args, 'num_prompts', None)
+    if num_prompts is not None and num_prompts <= 0:
+        raise ValueError('--num-prompts must be positive')
+    if (getattr(args, 'ready_check_timeout_sec', None) or 0) < 0:
+        raise ValueError('--ready-check-timeout-sec must be nonnegative')
+    if args.dataset_name in ('random', 'random-mm'):
+        if not 0 <= args.random_range_ratio < 1:
+            raise ValueError('--random-range-ratio must be in [0, 1)')
+        if args.random_input_len < 0 or args.random_prefix_len < 0 or args.random_output_len < 1:
+            raise ValueError('Random input and prefix lengths must be nonnegative and output length must be positive')
+    if args.random_batch_size < 1:
+        raise ValueError('--random-batch-size must be a positive integer')
+    if args.random_batch_size > 1 and not (embeddings and args.dataset_name == 'random'):
+        raise ValueError('--random-batch-size above 1 requires random embeddings')
+    if args.dataset_name == 'random-mm' and (embeddings or args.backend != 'openai-chat'):
+        raise ValueError('random-mm requires the openai-chat backend')
+    if args.dataset_name == 'random-mm':
+        from vllm.benchmarks.datasets import RandomMultiModalDataset
+        limits = args.random_mm_limit_mm_per_prompt
+        buckets = args.random_mm_bucket_config
+        if (not isinstance(limits, dict) or any(type(v) is not int or v < 0 for v in limits.values())
+                or args.random_mm_base_items_per_request < 0):
+            raise ValueError('Random multimodal item counts and limits must be nonnegative integers')
+        if any(min(shape) < 1 or not math.isfinite(weight) for shape, weight in buckets.items()):
+            raise ValueError('Random multimodal buckets require positive dimensions and finite weights')
+        # Reuse the pinned sampler's static checks without loading a tokenizer or sampling any media.
+        RandomMultiModalDataset(random_seed=args.seed).get_mm_item_sampling_params(
+            args.random_mm_base_items_per_request, args.random_mm_num_mm_items_range_ratio, limits, buckets)
+    audio_input = False
+    if args.dataset_name == 'hf':
+        from vllm.benchmarks.datasets import ASRDataset
+        audio_input = any(value in ASRDataset.SUPPORTED_DATASET_PATHS
+                          for value in (args.hf_name, args.dataset_path))
+    if audio_input != (args.backend == 'openai-audio' and not embeddings):
+        raise ValueError('Audio requests require the openai-audio backend and an HF ASR dataset')
+    if embeddings:
+        if args.goodput:
+            raise ValueError('--goodput requires generation requests')
+        return 'openai-embeddings'
+    path = urlsplit(url).path
+    if args.backend in ('openai', 'vllm') and path.endswith('/chat/completions'):
+        raise ValueError(f'{args.backend} sends prompt to /completions; use openai-chat for /chat/completions')
+    suffixes = {
+        'openai': ('/completions',), 'vllm': ('/completions',),
+        'openai-chat': ('/chat/completions',),
+        'openai-audio': ('/transcriptions', '/translations'),
+        'openai-embeddings': ('/v1/embeddings',),
+    }[args.backend]
+    if not path.endswith(suffixes):
+        raise ValueError(f'{args.backend} benchmark URL must end with {" or ".join(suffixes)}')
+    return args.backend
+
+
+def prepare_percentiles(args, *, staged):
+    metrics = [name.strip() for name in args.percentile_metrics.split(',')]
+    allowed = {'ttft', 'tpot', 'itl', 'e2el'}
+    if set(metrics) - allowed:
+        raise ValueError('--percentile-metrics must select from ' + ', '.join(sorted(allowed)))
+
+    percentiles = [item.strip() for item in args.metric_percentiles.split(',')]
+    try:
+        valid = all(0 <= float(item) <= 100 for item in percentiles)
+    except ValueError:
+        valid = False
+    if not valid:
+        raise ValueError('--metric-percentiles must be comma-separated numbers within [0, 100]')
+    if staged:
+        metrics.extend(('ttft', 'tpot'))
+        percentiles.append('95')
+    args.percentile_metrics = ','.join(dict.fromkeys(metrics))
+    args.metric_percentiles = ','.join(dict.fromkeys(percentiles))
+
+
+def validate_arrival_rate(args):
+    if not args.request_rate > 0:
+        raise ValueError('--request-rate must be positive (inf for unlimited)')
+    if not math.isfinite(args.burstiness) or args.burstiness <= 0:
+        raise ValueError('--burstiness must be finite and positive')
+    start, end = args.ramp_up_start_rps, args.ramp_up_end_rps
+    if args.ramp_up_strategy is None:
+        if start is not None or end is not None:
+            raise ValueError('Ramp-up RPS bounds require --ramp-up-strategy')
+        return
+    if args.request_rate != math.inf:
+        raise ValueError('--ramp-up-strategy cannot be combined with a finite --request-rate')
+    if start is None or end is None or not 0 < start <= end:
+        raise ValueError('Ramp-up requires both RPS bounds with 0 < start <= end')
+
+
+def run_native(raw, root, stage, validate_only, summary, *, measured_count=None, staged=False):
     if set(raw) != {'vllm_bench_serve'} or stage != 'all':
         raise ValueError('Use vllm_bench_serve alone, without suite fields or --stage')
     try:
@@ -129,8 +320,7 @@ def run_native(raw, root, stage, validate_only, summary, *, measured_count=None)
         raise ValueError(f'Native benchmarks require vllm==0.11.0, found {installed}')
     from vllm.benchmarks import serve
 
-    parser = argparse.ArgumentParser(prog='vllm bench serve', allow_abbrev=False)
-    serve.add_cli_args(parser)
+    parser = benchmark_parser(serve)
     try:
         from copy import copy
         opts = raw['vllm_bench_serve']
@@ -142,16 +332,28 @@ def run_native(raw, root, stage, validate_only, summary, *, measured_count=None)
         else:
             args = parse_options(parser, opts)
     except SystemExit as exc:
-        raise ValueError('Invalid vllm_bench_serve options (see parser diagnostic)') from exc
-    if not args.burstiness > 0:
-        raise ValueError('vllm_bench_serve.burstiness must be positive')
-    if getattr(args, 'dataset_name', None) == 'random-mm' and args.backend != 'openai-chat':
-        raise ValueError('random-mm requires the openai-chat backend')
+        raise ValueError('Invalid vllm_bench_serve options') from exc
+    headers = bench_headers(args.header or ())
+    if args.header:
+        args.header = [f'{name}={value}' for name, value in headers.items()]
+    origin = prepare_benchmark_address(args)
+    if not 0 <= args.seed < 2**32:
+        raise ValueError('--seed must be an integer in [0, 4294967295]')
+    validate_arrival_rate(args)
+    if args.max_concurrency is not None and args.max_concurrency < 1:
+        raise ValueError('--max-concurrency must be a positive integer')
+    backend = validate_request_mode(args, staged=staged)
+    prepare_percentiles(args, staged=staged)
     for item in getattr(args, 'metadata', None) or []:
         if '=' not in item or not item.partition('=')[0].strip():
             raise ValueError('vllm_bench_serve.metadata requires KEY=VALUE')
     if getattr(args, 'goodput', None):
-        serve.check_goodput_args(args)
+        # v0.11 folds repeated names into a dict. Validate every supplied SLO
+        # before an entry can be replaced by a later threshold.
+        for pair in args.goodput:
+            thresholds = serve.check_goodput_args(argparse.Namespace(goodput=[pair]))
+            if not all(math.isfinite(value) for value in thresholds.values()):
+                raise ValueError('--goodput thresholds must be finite')
     export_dir = Path(args.result_dir or '.')
     export = bool(args.save_result or args.append_result)
     export_name = export_filename(args) if export or args.result_filename is not None else None
@@ -188,17 +390,17 @@ def run_native(raw, root, stage, validate_only, summary, *, measured_count=None)
         args.dataset_path = str(source)
     options = portable(vars(args))
     if options.get('header'):
-        options['header'] = [header.partition('=')[0] for header in options['header']]
-        if any('=' not in header for header in args.header):
-            raise ValueError('vllm_bench_serve.header requires NAME=VALUE')
-    for key in ('base_url', 'endpoint'):
-        if options.get(key):
-            parts = urlsplit(options[key])
-            query = urlencode([(name,'[REDACTED]') for name,_ in parse_qsl(parts.query,keep_blank_values=True)])
-            options[key] = urlunsplit((parts.scheme,parts.netloc.rsplit('@',1)[-1],parts.path,query,''))
+        options['header'] = list(headers)
     setup = dict(mode='vllm_bench_serve', vllm_version=installed, api_key_env='OPENAI_API_KEY',
                  options=options)
+    if measured_count is not None and export:
+        setup['primary_export'] = str((Path(args.result_dir)/export_name).relative_to(root))
+        setup['export_manifest_format'] = 'sha256-v1'
+    if options.get('metadata'):
+        setup['options'] = dict(options, metadata=['[REDACTED]'] * len(options['metadata']))
     atomic_json(root/'setup.json', setup)
+    if measured_count is not None and not validate_only:
+        summary['setup_signature'] = artifact_signature(root/'setup.json')
     counts = dict(selected=None, dispatched=0, successful=0)
     artifacts = dict(report='not_generated', result='not_generated',
                      export='not_generated' if export else 'not_requested')
@@ -212,16 +414,23 @@ def run_native(raw, root, stage, validate_only, summary, *, measured_count=None)
         summary['request_count_status'] = 'unknown'
         checkpoint = dict(summary, requests=dict(selected=None, dispatched=None, successful=None))
     atomic_json(root/'summary.json', checkpoint)
-    report = NativeReport(root, artifacts)
-    # The pinned CLI writes optional exports after printing the table. Run its
-    # measurement once, persist the return value, then perform that export.
-    args.save_result = args.append_result = False
-    try:
-        with observe_requests(serve, counts, root, summary, measured_count), redirect_stdout(report):
-            result = serve.main(args)
-    finally:
-        report.close()
-        args.save_result, args.append_result = options['save_result'], options['append_result']
+    with observe_requests(serve, counts, root, summary, measured_count,
+                          origin=origin, headers=headers, backend=backend):
+        report = NativeReport(root, artifacts, setup['options'])
+        args.save_result = args.append_result = False
+        try:
+            with redirect_stdout(report), redirect_stderr(ProgressStream(sys.stderr)):
+                result = serve.main(args)
+        finally:
+            report.close()
+            args.save_result, args.append_result = options['save_result'], options['append_result']
+        status = archive_measurement(serve, args, root, result, counts, artifacts, summary,
+                                     options, export, export_name, single, measured_count)
+    return status
+
+
+def archive_measurement(serve, args, root, result, counts, artifacts, summary, options,
+                        export, export_name, single, measured_count):
     traffic_status = 'failed'
     selected, sent, successful = counts['selected'], counts['dispatched'], counts['successful']
     consistent = (selected is not None and 0 <= successful <= sent <= selected
@@ -232,11 +441,9 @@ def run_native(raw, root, stage, validate_only, summary, *, measured_count=None)
     if artifacts['report'] != 'complete':
         raise ValueError('vLLM returned without a complete serving benchmark report')
     if isinstance(result.get('errors'), list):
-        credentials = [os.environ.get('OPENAI_API_KEY')]
-        credentials.extend(h.partition('=')[2] for h in (args.header or []))
-        for secret in filter(None, credentials):
-            result['errors'] = [e.replace(secret,'[REDACTED]') if isinstance(e,str) else e
-                                for e in result['errors']]
+        secrets = bench_secrets(vars(args))
+        result['errors'] = [redact_values(error, secrets) if isinstance(error, str) else error
+                            for error in result['errors']]
     artifacts['result'] = 'failed'
     atomic_json(root/'vllm-result.json', result)
     artifacts['result'] = 'complete'
@@ -264,6 +471,7 @@ def run_native(raw, root, stage, validate_only, summary, *, measured_count=None)
         files = export_result(serve, path, result, options)
         if measured_count is not None:
             summary['export_files'] = {str(f.relative_to(root)): artifact_signature(f) for f in files}
+            summary['export_manifest_sha256'] = export_manifest_checksum(summary)
         artifacts['export'] = 'complete'
         summary['export_path'] = str(path)
     if measured_count is not None:
@@ -288,13 +496,20 @@ def portable(value):
 
 
 @contextmanager
-def observe_requests(serve, counts, root, summary, measured_count=None):
+def observe_requests(serve, counts, root, summary, measured_count=None, *, origin, headers=None, backend=None):
     # Pinned v0.11.0 sends pbar (even when None) only on measured dispatches.
     # Readiness and start/stop-profiler calls bypass the measured semaphore.
     get_samples = serve.get_samples
     backends = serve.ASYNC_REQUEST_FUNCS
+    from multidict import CIMultiDict
     # Upstream removes output_lens from compact JSON after computing its report.
     # Count the lengths it actually used for TPOT before that optional removal.
+    def checkpoint():
+        snapshot = summary
+        if measured_count is not None and summary.get('request_count_status') != 'final':
+            snapshot = dict(summary, requests=dict(selected=counts['selected'], dispatched=None, successful=None))
+        atomic_json(root/'summary.json', snapshot)
+
     if measured_count is not None:
         benchmark = serve.benchmark
 
@@ -306,21 +521,44 @@ def observe_requests(serve, counts, root, summary, measured_count=None):
     def selected(*args, **kwargs):
         samples = get_samples(*args, **kwargs)
         counts['selected'] = len(samples)
-        snapshot = summary
-        if measured_count is not None:
-            snapshot = dict(summary, requests=dict(selected=len(samples), dispatched=None, successful=None))
-        atomic_json(root/'summary.json', snapshot)
+        checkpoint()
         if measured_count is not None and len(samples) != measured_count:
             raise ValueError(f'vLLM selected {len(samples)} requests; this stage requires {measured_count}')
         if not samples:
             raise ValueError('No benchmark requests selected')
+        if backend in ('openai', 'vllm', 'openai-embeddings') and any(
+                getattr(sample, 'multi_modal_data', None) for sample in samples):
+            raise ValueError(f'{backend} cannot send sampled image, video or audio content')
         return samples
+
+    extra_headers = headers or {}
+
+    class ModelSession:
+        # v0.11.0 constructs fresh headers inside its embeddings backend.
+        def __init__(self, session, measured):
+            self.measured = measured
+            self.session = session
+
+        def post(self, *, headers, **kwargs):
+            from model_http import model_post
+            # Some upstream paths omit extra_headers. Apply configured values,
+            # preserving the request ID chosen by the native generation handler.
+            merged = CIMultiDict(headers)
+            merged.update(extra_headers)
+            if 'x-request-id' in headers:
+                merged['x-request-id'] = headers['x-request-id']
+            return model_post(self.session, origin=origin, headers=merged,
+                              on_dispatch=record_dispatch if self.measured else None, **kwargs)
+
+    def record_dispatch():
+        counts['dispatched'] += 1
 
     def observe(fn):
         async def request(*args, **kwargs):
+            if 'session' in kwargs:
+                kwargs['session'] = ModelSession(kwargs['session'], 'pbar' in kwargs)
             if 'pbar' not in kwargs:
                 return await fn(*args, **kwargs)
-            counts['dispatched'] += 1
             output = await fn(*args, **kwargs)
             if output.success:
                 counts['successful'] += 1
@@ -340,14 +578,20 @@ def observe_requests(serve, counts, root, summary, measured_count=None):
 
 
 class NativeReport:
-    def __init__(self, root, artifacts):
+    def __init__(self, root, artifacts, public_options):
+        self.console = ProgressStream(sys.stdout)
+        self.public_options = public_options
         self.destination = root/'vllm-report.txt'
         self.artifacts = artifacts
         self.pending = ''
         self.file = None
 
     def write(self, text):
-        self.pending += text
+        # vLLM 0.11 prints its argparse Namespace before starting the benchmark.
+        # Use the same sanitized parameters as setup.json for that diagnostic.
+        visible = str(argparse.Namespace(**self.public_options)) if text.startswith('Namespace(') else text
+        self.console.write(visible)
+        self.pending += visible
         while '\n' in self.pending:
             line, self.pending = self.pending.split('\n', 1)
             if self.file is None:
@@ -369,6 +613,7 @@ class NativeReport:
         return len(text)
 
     def flush(self):
+        self.console.flush()
         if self.file:
             self.file.flush()
 
@@ -409,3 +654,24 @@ def export_result(serve, path, result, options):
                 os.link(sidecar, destination)
                 published.append(destination)
         return published
+
+
+def inspect_workloads(payload):
+    from perf_native_stages import native_inputs
+    flags = set()
+    parsed = prepare_argv_config(dict(payload), public_flags=flags)
+    return dict(inputs=native_inputs(parsed), public_flags=sorted(flags))
+
+
+if __name__ == '__main__':
+    # Native libraries may print to stdout. Keep the preflight reply on its own fd.
+    with os.fdopen(int(sys.argv[1]), 'w') as manifest:
+        try:
+            reply = inspect_workloads(json.load(sys.stdin))
+        except BenchmarkArgumentError as exc:
+            reply = dict(error=str(exc))
+        except ImportError as exc:
+            reply = dict(error=f'Cannot load the native benchmark dependency {exc.name}')
+        except (ValueError, TypeError, IndexError, KeyError, SystemExit):
+            reply = dict(error='Invalid benchmark arguments; check option names, values and grouping')
+        json.dump(reply, manifest)

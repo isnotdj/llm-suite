@@ -3,16 +3,29 @@ import asyncio
 import hashlib
 import json
 import math
-import os
 import re
+import time
 from tempfile import NamedTemporaryFile
 from pathlib import Path
+from typing import NamedTuple, Optional
 from uuid import uuid4
 
-from perf_bench_serve import count_checksum, result_metrics, run_native
+from model_http import bench_secrets, redact_values
+from perf_bench_serve import count_checksum, export_manifest_checksum, portable, result_metrics, run_native
 from perf_stage_inputs import freeze_inputs, validate_stage_input_options
 from run_inputs import restrict_run_readers
 from run_journal import atomic_json
+
+
+class Selection(NamedTuple):
+    status: str
+    concurrency: Optional[int]
+    rules_status: str
+
+    @property
+    def can_assess_soak(self):
+        # v1/v2 assessed the executed soak without a persisted scan decision.
+        return self.status == 'not_recorded' or (self.status == 'committed' and self.rules_status == 'verified')
 
 
 def positive(value, name):
@@ -79,27 +92,21 @@ def workloads(raw):
         if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', name) or name.casefold() in seen | {'inputs'}:
             raise ValueError(f'Invalid or duplicate profile name: {name!r}')
         seen.add(name.casefold())
-        opts = {**base, **options(profile.get('vllm_bench_serve', {}))}
+        override = options(profile.get('vllm_bench_serve', {}))
+        opts = {**base, **override}
+        if 'header' in base and 'header' in override:
+            if not isinstance(base['header'], list) or not isinstance(override['header'], list):
+                raise ValueError(f'{name}: --header requires an array of NAME=VALUE strings')
+            opts['header'] = base['header'] + override['header']
         if not opts.get('model') or not opts.get('dataset_name'):
             raise ValueError(f'{name}: set native model and dataset_name')
-        # Request the official metrics used for sweet-spot selection.
-        for key, default, required in [('metric_percentiles', '99', ('95',)),
-                                       ('percentile_metrics', 'ttft,tpot,itl', ('ttft','tpot'))]:
-            value = opts.get(key, default)
-            if not isinstance(value, str):
-                raise ValueError(f'{key} must be a comma-separated string')
-            values = [v.strip() for v in value.split(',')]
-            if key == 'metric_percentiles' and not all(0 <= float(v) <= 100 for v in values):
-                raise ValueError(f'{name}: metric_percentiles must be within [0, 100]')
-            if key == 'percentile_metrics' and set(values) - {'ttft', 'tpot', 'itl', 'e2el'}:
-                raise ValueError(f'{name}: invalid percentile_metrics')
-            opts[key] = ','.join(dict.fromkeys([*values, *required]))
-        if (str(opts.get('endpoint', '')).endswith('/v1/embeddings')
-                or 'openai-embeddings' in (opts.get('backend'), opts.get('endpoint_type'))
-                or int(opts.get('random_batch_size', 1)) != 1):
-            raise ValueError(f'{name}: staged benchmarks require generation requests; use single-run mode for embeddings')
         result[name] = opts
     return result
+
+
+def valid_slo(slo):
+    return (isinstance(slo, dict) and set(slo) == {'ttft_ms', 'tpot_ms'}
+            and all(type(v) in (int, float) and math.isfinite(v) and v > 0 for v in slo.values()))
 
 
 def assess_point(point, slo):
@@ -154,8 +161,7 @@ def run_stages(raw, root, stage, validate_only, summary):
         levels(overload, 'overload_concurrency')
     soak = positive(raw.get('soak_requests', 1000), 'soak_requests')
     slo = raw.get('slo', {'ttft_ms': 2000, 'tpot_ms': 50})
-    if not isinstance(slo, dict) or set(slo) != {'ttft_ms', 'tpot_ms'} or any(
-            type(v) not in (int, float) or not math.isfinite(v) or v <= 0 for v in slo.values()):
+    if not valid_slo(slo):
         raise ValueError('slo requires positive ttft_ms and tpot_ms')
     sources = [Path(opts['dataset_path']) for opts in profiles.values()
                if opts.get('dataset_path') and Path(opts['dataset_path']).exists()]
@@ -170,7 +176,10 @@ def run_stages(raw, root, stage, validate_only, summary):
         validate_stage_input_options(name, opts)
         folder = root/name
         folder.mkdir()
-        run_native({'vllm_bench_serve': opts}, folder, 'all', True, {})
+        try:
+            run_native({'vllm_bench_serve': opts}, folder, 'all', True, {}, staged=True)
+        except ValueError as exc:
+            raise ValueError(f'{name}: {exc}') from exc
         if opts['dataset_name'] == 'prefix_repetition':
             prefixes = int(opts.get('prefix_repetition_num_prefixes', 10))
             if prefixes < 1 or any(count % prefixes for count in counts):
@@ -184,11 +193,12 @@ def run_stages(raw, root, stage, validate_only, summary):
 
     summary['operation'] = 'freeze_inputs'
     inputs = freeze_inputs(root, profiles, snapshots)
-    plan = dict(schema='native_stages_v4', run_id=summary['run_id'], profiles=list(profiles), stage=stage,
+    plan = dict(schema='native_stages_v5', run_id=summary['run_id'], profiles=list(profiles), stage=stage,
                 concurrency=scan, requests_per_concurrency=factor, overload_concurrency=overload,
                 soak_requests=soak, slo=slo, near_peak_ratio=0.95, inputs=inputs, rounds=rounds)
     summary['operation'] = 'commit_plan'
     atomic_json(root/'setup.json', plan)
+    used_seeds = set()
     for entry in rounds:
         name, phase = entry['profile'], entry['phase']
         summary.update(active_profile=name, phase=phase, operation='create_stage_directory')
@@ -198,9 +208,9 @@ def run_stages(raw, root, stage, validate_only, summary):
         c = entry['concurrency']
         identity = dict(run_id=plan['run_id'], sequence=entry['sequence'])
         if phase == 'soak':
-            selection_status, c = read_selection(root, plan, name)
-            if selection_status != 'committed':
-                raise ValueError(f'{name}: scan selection is {selection_status}; cannot start soak')
+            selection_status, c, rule_status = read_selection(root, plan, name)
+            if selection_status != 'committed' or rule_status != 'verified':
+                raise ValueError(f'{name}: scan selection is {selection_status} (rules: {rule_status}); cannot start soak')
             if c is None:
                 atomic_json(folder/'summary.json', dict(identity, overall_status='skipped_no_sweet_spot'))
                 continue
@@ -208,12 +218,22 @@ def run_stages(raw, root, stage, validate_only, summary):
         atomic_json(folder/'summary.json', child)
         params = dict(profiles[name], num_prompts=entry['expected'], max_concurrency=c,
                       request_rate='inf', ready_check_timeout_sec=0)
+        if params['dataset_name'] == 'random':
+            seed_params = dict(vars(params['_namespace'])) if '_namespace' in params else {}
+            seed_params.update({key: value for key, value in params.items() if key != '_namespace'})
+            material = json.dumps([portable(seed_params), time.time_ns()], sort_keys=True, separators=(',', ':'),
+                                  ensure_ascii=False).encode('utf-8')
+            seed = int.from_bytes(hashlib.sha256(material).digest()[:4], 'big')
+            while seed in used_seeds:
+                seed = (seed + 1) % (2**32)
+            used_seeds.add(seed)
+            params['seed'] = seed
         if phase == 'connectivity' and params['dataset_name'] == 'prefix_repetition':
             params['prefix_repetition_num_prefixes'] = 1
         try:
             summary['operation'] = 'run_benchmark'
             status = run_native({'vllm_bench_serve': params}, folder, 'all', False, child,
-                                measured_count=entry['expected'])
+                                measured_count=entry['expected'], staged=True)
         except (Exception, KeyboardInterrupt, asyncio.CancelledError) as exc:
             # Base recovery on the last successful write, never on speculative memory.
             saved = json.loads((folder/'summary.json').read_text())
@@ -227,10 +247,7 @@ def run_stages(raw, root, stage, validate_only, summary):
             if (saved.get('artifacts', {}).get('export') == 'pending' and not interrupted
                     and child.get('artifacts', {}).get('export') == 'failed'):
                 saved['artifacts']['export'] = 'failed'
-            detail = str(exc)
-            secrets = [os.environ.get('OPENAI_API_KEY')] + [h.partition('=')[2] for h in params.get('header', [])]
-            for value in filter(None, secrets):
-                detail = detail.replace(value, '[REDACTED]')
+            detail = redact_values(str(exc), bench_secrets(params))
             saved['errors'] = [{'type': type(exc).__name__, 'detail': detail}]
             try:
                 atomic_json(folder/'summary.json', saved)
@@ -252,11 +269,11 @@ def stage_record_error(child, schema):
     for field in ('artifacts', 'artifact_signatures', 'metrics', 'requests'):
         if field in child and not isinstance(child[field], dict):
             return f'Invalid stage field: {field}'
-    for field in ('overall_status', 'measurement_status', 'request_count_status'):
+    for field in ('overall_status', 'measurement_status'):
         if field in child and not isinstance(child[field], str):
             return f'Invalid stage field: {field}'
     artifacts = child.get('artifacts', {})
-    if ('export' in artifacts or (schema == 'native_stages_v4' and child.get('measurement_status'))) and (
+    if ('export' in artifacts or (schema in ('native_stages_v4', 'native_stages_v5') and child.get('measurement_status'))) and (
             artifacts.get('export') not in ('complete', 'pending', 'failed', 'not_requested', 'not_generated')):
         return 'Invalid stage field: artifacts.export'
     errors = child.get('errors', [])
@@ -265,10 +282,12 @@ def stage_record_error(child, schema):
     return None
 
 
-def export_integrity(folder, child):
+def export_integrity(folder, child, schema, setup):
     from perf_report_jobs import _inside
     from perf_resources import artifact_signature
     if 'export_files' not in child:
+        if schema == 'native_stages_v5':
+            return 'invalid'
         # Older runs recorded an absolute destination without a content signature.
         path = child.get('export_path')
         if isinstance(path, str) and Path(path).is_relative_to(folder/'exports'):
@@ -279,6 +298,17 @@ def export_integrity(folder, child):
     files = child['export_files']
     if not isinstance(files, dict) or not files:
         return 'invalid'
+    if schema == 'native_stages_v5' and setup is None:
+        return 'invalid'
+    if setup is not None:
+        primary = (setup['primary_export'] if 'primary_export' in setup
+                   else historical_primary_export(folder, setup['options'], child))
+        if not isinstance(primary, str) or primary not in files:
+            return 'invalid'
+        if 'export_manifest_format' in setup and (
+                setup['export_manifest_format'] != 'sha256-v1' or
+                child.get('export_manifest_sha256') != export_manifest_checksum(child)):
+            return 'invalid'
     for name, expected in files.items():
         relative = Path(name)
         if not relative.is_relative_to('exports') or '..' in relative.parts:
@@ -291,30 +321,87 @@ def export_integrity(folder, child):
     return 'verified'
 
 
+def read_verified_bytes(path, signature):
+    if not isinstance(signature, dict) or signature.get('size') != path.stat().st_size:
+        return None
+    data = path.read_bytes()
+    actual = dict(filename=path.name, size=len(data), sha256=hashlib.sha256(data).hexdigest())
+    return data if actual == signature else None
+
+
+def read_round_setup(path, signature):
+    if not isinstance(signature, dict):
+        return 'missing_signature', None
+    if not path.is_file():
+        return 'missing', None
+    data = read_verified_bytes(path, signature)
+    if data is None:
+        return 'corrupt', None
+    try:
+        setup = json.loads(data)
+        options = setup['options']
+        save, append = options['save_result'], options['append_result']
+    except (ValueError, TypeError, KeyError):
+        return 'corrupt', None
+    if type(save) is not bool or type(append) is not bool:
+        return 'corrupt', None
+    return 'verified', setup
+
+
+def historical_primary_export(folder, options, child):
+    # Earlier v5 archives recorded the original absolute destination. Match
+    # its round-relative suffix so moving the archive does not break rebuilds.
+    destination = child.get('export_path')
+    files = child.get('export_files')
+    if not isinstance(destination, str) or not isinstance(files, dict):
+        return None
+    target = Path(destination)
+    if (not target.is_absolute() or str(target.parent) != options.get('result_dir')
+            or options.get('result_filename') not in (None, target.name)):
+        return None
+    prefix = f'/{folder.parent.name}/{folder.name}/'
+    matches = [name for name in files if destination.endswith(prefix + name)]
+    return matches[0] if len(matches) == 1 else None
+
+
 def read_round(root, entry, plan, selection=None):
     from perf_report_jobs import _inside
     schema = plan['schema']
     relative = Path(entry['profile'])/entry['phase']
     if any(not re.fullmatch(r'[A-Za-z0-9_-]+', entry[key]) for key in ('profile', 'phase')):
         raise ValueError('Invalid stage path in run plan')
-    folder = _inside(root, relative)
     record = dict(entry)
-    child_file = _inside(root, relative/'summary.json')
+    filenames = ['summary.json', 'vllm-report.txt', 'vllm-result.json']
+    if schema == 'native_stages_v5':
+        filenames.append('setup.json')
+    paths = {}
+    for filename in filenames:
+        try:
+            paths[filename] = _inside(root, relative/filename)
+        except (ValueError, OSError, RuntimeError) as exc:
+            if filename == 'setup.json':
+                record['setup_integrity'] = 'invalid'
+            return dict(record, status='invalid_stage_record', errors=[dict(detail=str(exc))]), None
+    child_file = paths['summary.json']
+    folder = child_file.parent
     try:
         child = json.loads(child_file.read_text()) if child_file.is_file() else {}
     except ValueError:
         child = None
     error = stage_record_error(child, schema)
     if error:
-        return dict(record, status='invalid_stage_record', errors=[dict(detail=error)])
+        return dict(record, status='invalid_stage_record', errors=[dict(detail=error)]), None
+    if 'setup_signature' in child and schema != 'native_stages_v5':
+        return dict(record, status='invalid_stage_record',
+                    errors=[dict(detail='Stage setup signature conflicts with the saved plan version')]), None
     status = child.get('overall_status')
-    if schema in ('native_stages_v3', 'native_stages_v4') and child_file.is_file():
+    if schema in ('native_stages_v3', 'native_stages_v4', 'native_stages_v5') and child_file.is_file():
         mismatch = round_mismatch(plan, entry, child, selection)
         if mismatch:
-            return dict(record, status='round_mismatch', errors=[dict(detail=mismatch)])
-    if schema in ('native_stages_v3', 'native_stages_v4') and not child_file.is_file():
+            return dict(record, status='round_mismatch', errors=[dict(detail=mismatch)]), None
+    if schema in ('native_stages_v3', 'native_stages_v4', 'native_stages_v5') and not child_file.is_file():
         return dict(record, status='unconfirmed' if folder.exists() else 'not_started_or_unrecorded',
-                    request_count_status='unknown', requests=dict(selected=None, dispatched=None, successful=None))
+                    request_count_status='unknown', requests=dict(selected=None, dispatched=None, successful=None)), None
     if status is None:
         status = 'unconfirmed' if folder.exists() else 'not_started_or_unrecorded'
     elif status in ('running', 'preparing', 'export_pending'):
@@ -326,48 +413,77 @@ def read_round(root, entry, plan, selection=None):
     if 'measurement_status' not in record and status not in ('not_started_or_unrecorded', 'skipped_no_sweet_spot'):
         record['measurement_status'] = 'unconfirmed'
     record['export_status'] = child.get('artifacts', {}).get('export', 'unknown')
-    if record['export_status'] == 'complete':
-        try:
-            record['export_integrity'] = export_integrity(folder, child)
-        except ValueError:
-            record['export_integrity'] = 'invalid'
     if record['export_status'] == 'pending':
         record['export_status'] = 'unconfirmed'
+    requires_count_status = schema in ('native_stages_v4', 'native_stages_v5')
     if 'request_count_status' not in record:
         if child.get('measurement_status'):
-            record['request_count_status'] = 'final'
+            record['request_count_status'] = 'unknown' if requires_count_status else 'final'
         else:
             selected = child.get('requests', {}).get('selected')
             record.update(request_count_status='unknown',
                           requests=dict(selected=selected, dispatched=None, successful=None))
-    from perf_resources import artifact_signature
+    setup = None
+    if schema == 'native_stages_v5' and child.get('measurement_status'):
+        setup_integrity, setup = read_round_setup(paths['setup.json'], child.get('setup_signature'))
+        record['setup_integrity'] = setup_integrity
+        if setup is not None:
+            options = setup['options']
+            requested = options['save_result'] or options['append_result']
+            record['export_requested'] = requested
+            export_state = child['artifacts']['export']
+            if not requested:
+                allowed = ('not_requested',)
+            elif child.get('overall_status') in ('complete', 'incomplete'):
+                allowed = ('complete',)
+            else:
+                allowed = ('complete', 'pending', 'failed')
+            if export_state not in allowed:
+                record['export_integrity'] = 'invalid'
+    if record['export_status'] == 'complete' and 'export_integrity' not in record:
+        try:
+            record['export_integrity'] = export_integrity(folder, child, schema, setup)
+        except (ValueError, OSError, RuntimeError):
+            record['export_integrity'] = 'invalid'
+    report_text = None
+    result = None
     integrity = record['artifact_integrity'] = {}
     for key, filename in [('report', 'vllm-report.txt'), ('result', 'vllm-result.json')]:
-        path = _inside(root, relative/filename)
+        path = paths[filename]
         expected = child.get('artifact_signatures', {}).get(key)
         if path.is_file():
             record[key] = str(relative/filename)
+            data = None
             if expected is None:
                 integrity[key] = ('missing_signature' if schema != 'native_stages_v1' and child.get('measurement_status')
                                   else 'unverified')
             else:
-                integrity[key] = 'verified' if artifact_signature(path) == expected else 'corrupt'
+                data = read_verified_bytes(path, expected)
+                integrity[key] = 'verified' if data is not None else 'corrupt'
+            if key == 'report':
+                if integrity[key] == 'unverified':
+                    report_text = path.read_bytes()  # Unsigned historical report.
+                elif data is None:
+                    report_text = f'[{integrity[key]} vllm-report.txt]\n'.encode()
+                else:
+                    report_text = data
+            elif integrity[key] == 'verified' and child.get('measurement_status'):
+                result = json.loads(data)
         elif expected or child.get('measurement_status'):
             integrity[key] = 'missing'
     measurement_complete = False
-    if {'corrupt', 'missing_signature'} & set(integrity.values()):
+    if record.get('setup_integrity') in ('corrupt', 'missing_signature') or {'corrupt', 'missing_signature'} & set(integrity.values()):
         record['status'] = 'corrupt_artifact'
-    elif 'missing' in integrity.values():
+    elif record.get('setup_integrity') == 'missing' or 'missing' in integrity.values():
         record['status'] = 'missing_artifact'
     elif integrity.get('result') == 'verified' and child.get('measurement_status'):
-        result = json.loads((root/record['result']).read_text())
         record['metrics'] = result_metrics(result)
         counts = child.get('requests', {})
         coverage = counts.get('tpot_samples') if isinstance(counts, dict) else None
         successful = counts.get('successful') if isinstance(counts, dict) else None
         valid = (type(coverage) is int and type(successful) is int and
                  0 <= coverage <= successful == result.get('completed'))
-        if schema == 'native_stages_v4':
+        if schema in ('native_stages_v4', 'native_stages_v5'):
             valid = valid and child.get('count_sha256') == count_checksum(child)
         measurement_complete = valid and child['measurement_status'] == 'complete'
         if not valid:
@@ -375,9 +491,20 @@ def read_round(root, entry, plan, selection=None):
     elif schema in ('native_stages_v1', 'native_stages_v2') and record['status'] == 'complete':
         # Historical runs may only have the stage summary as measurement evidence.
         measurement_complete = True
-    if measurement_complete and (entry['phase'].startswith('scan-') or entry['phase'] == 'soak'):
+    count_status = record['request_count_status']
+    committed = bool(child.get('measurement_status')) or measurement_complete
+    if (count_status not in ('unknown', 'partial', 'final')
+            or (committed and count_status != 'final' and (requires_count_status or 'request_count_status' in child))
+            or (requires_count_status and count_status == 'final' and not committed)):
+        measurement_complete = False
+        record['status'] = 'invalid_stage_record'
+        record.setdefault('errors', []).append(dict(detail='Request count status conflicts with the measurement commit'))
+    rules_match = selection is None or selection.rules_status != 'mismatch'
+    scan = entry['phase'].startswith('scan-') and rules_match
+    soak = entry['phase'] == 'soak' and selection is not None and selection.can_assess_soak
+    if measurement_complete and (scan or soak) and valid_slo(plan.get('slo')):
         record['acceptance'] = assess_point(record, plan['slo'])
-    return record
+    return record, report_text
 
 
 def select_sweet(points, plan):
@@ -396,8 +523,8 @@ def round_mismatch(plan, entry, child, selection):
             or child['sequence'] != entry['sequence']):
         return 'Stage run_id or sequence does not match the plan'
     expected = entry['concurrency']
-    if entry['phase'] == 'soak' and selection and selection[0] == 'committed':
-        expected = selection[1]
+    if entry['phase'] == 'soak' and selection and selection.status == 'committed':
+        expected = selection.concurrency
         if (child.get('overall_status') == 'skipped_no_sweet_spot') != (expected is None):
             return 'Soak execution conflicts with the committed selection'
     if expected is not None and (type(child.get('concurrency')) is not int or child['concurrency'] != expected):
@@ -421,14 +548,19 @@ def selection_checksum(decision):
     return hashlib.sha256(payload).hexdigest()
 
 
+def selection_rules(plan):
+    return {'slo': plan.get('slo'), 'near_peak_ratio': plan.get('near_peak_ratio')}
+
+
 def commit_selection(root, plan, name):
     rounds = scan_rounds(plan, name)
-    points = [read_round(root, entry, plan) for entry in rounds]
+    points = [read_round(root, entry, plan)[0] for entry in rounds]
     if any(p['status'] not in ('complete', 'failed', 'incomplete') or
+           p.get('export_integrity') in ('missing', 'invalid', 'corrupt') or
            p.get('measurement_status') != p['status'] for p in points):
         raise ValueError(f'{name}: cannot commit selection from unconfirmed scan results')
     decision = dict(run_id=plan['run_id'], profile=name, scan_sequences=[r['sequence'] for r in rounds],
-                    sweet_concurrency=select_sweet(points, plan))
+                    sweet_concurrency=select_sweet(points, plan), rules=selection_rules(plan))
     atomic_json(root/name/'selection.json', dict(decision, sha256=selection_checksum(decision)))
 
 
@@ -440,34 +572,42 @@ def read_selection(root, plan, name):
         file = _inside(root, Path(name)/'selection.json')
         decision = json.loads(file.read_text())
     except FileNotFoundError:
-        return 'unconfirmed', None
-    except (ValueError, IsADirectoryError):
-        return 'invalid', None
+        return Selection('unconfirmed', None, 'unconfirmed')
+    except (ValueError, OSError, RuntimeError):
+        return Selection('invalid', None, 'unconfirmed')
     if not isinstance(decision, dict):
-        return 'invalid', None
+        return Selection('invalid', None, 'unconfirmed')
     checksum = decision.pop('sha256', None)
     c = decision.get('sweet_concurrency')
     if (checksum != selection_checksum(decision) or decision.get('run_id') != plan['run_id']
             or decision.get('profile') != name or 'sweet_concurrency' not in decision
             or decision.get('scan_sequences') != [r['sequence'] for r in scan_rounds(plan, name)]
             or (c is not None and (type(c) is not int or c not in plan['concurrency']))):
-        return 'invalid', None
-    return 'committed', c
+        return Selection('invalid', None, 'unconfirmed')
+    if 'rules' not in decision:
+        return Selection('committed', c, 'not_recorded')
+    rule_status = ('verified' if selection_checksum(decision['rules']) == selection_checksum(selection_rules(plan))
+                   else 'mismatch')
+    return Selection('committed', c, rule_status)
 
 
 def publish_reports(root):
     from perf_report_jobs import _inside
     plan = json.loads(_inside(root, 'setup.json').read_text())
-    if plan['schema'] not in ('native_stages_v1', 'native_stages_v2', 'native_stages_v3', 'native_stages_v4'):
+    if plan['schema'] not in ('native_stages_v1', 'native_stages_v2', 'native_stages_v3', 'native_stages_v4', 'native_stages_v5'):
         raise ValueError('Unknown native stage plan')
     summary = {key: plan[key] for key in ('stage', 'concurrency', 'requests_per_concurrency',
-                                          'overload_concurrency', 'soak_requests', 'slo')}
+                                          'overload_concurrency', 'soak_requests')}
+    summary['slo'] = plan.get('slo')
     summary.update(mode='native_stages', profiles={n: {'runs': []} for n in plan['profiles']}, errors=[])
     if 'run_id' in plan:
         summary['run_id'] = plan['run_id']
     index = []
     statuses = set()
-    if plan['schema'] in ('native_stages_v3', 'native_stages_v4'):
+    if not valid_slo(summary['slo']):
+        statuses.add('invalid_stage_record')
+        summary['errors'].append(dict(detail='Missing or invalid SLO in the saved run plan'))
+    if plan['schema'] in ('native_stages_v3', 'native_stages_v4', 'native_stages_v5'):
         if plan['stage'] not in ('all', 'connectivity', 'scan', 'overload', 'soak'):
             raise ValueError('Unknown stage in saved plan')
         expected = planned_rounds(plan['profiles'], plan['stage'], plan['concurrency'],
@@ -479,19 +619,28 @@ def publish_reports(root):
     selections = {}
     if plan['stage'] in ('all', 'scan', 'soak'):
         for name, state in summary['profiles'].items():
-            selection = (read_selection(root, plan, name) if plan['schema'] in ('native_stages_v3', 'native_stages_v4')
-                         else ('not_recorded', None))
+            selection = (read_selection(root, plan, name) if plan['schema'] in ('native_stages_v3', 'native_stages_v4', 'native_stages_v5')
+                         else Selection('not_recorded', None, 'not_recorded'))
             selections[name] = selection
-            state['selection_status'], state['sweet_concurrency'] = selection
-            if selection[0] in ('invalid', 'unconfirmed'):
-                statuses.add('invalid_selection' if selection[0] == 'invalid' else 'unconfirmed')
+            state['selection_status'], state['sweet_concurrency'], state['selection_rules_status'] = selection
+            if state['selection_rules_status'] == 'mismatch':
+                statuses.add('invalid_selection')
+                summary['errors'].append(dict(profile=name, detail='Saved selection rules differ from the run plan'))
+            if selection.status in ('invalid', 'unconfirmed'):
+                statuses.add('invalid_selection' if selection.status == 'invalid' else 'unconfirmed')
     with NamedTemporaryFile(dir=root, delete=False) as output:
         tmp = Path(output.name)
     try:
         with tmp.open('wb') as output:
             for entry in plan['rounds']:
                 name, phase = entry['profile'], entry['phase']
-                record = read_round(root, entry, plan, selections.get(name))
+                # Keep round input I/O separate from root report writes. A failed
+                # publication must propagate to the caller.
+                try:
+                    record, report_text = read_round(root, entry, plan, selections.get(name))
+                except OSError as exc:
+                    record = dict(entry, status='invalid_stage_record',
+                                  errors=[dict(type=type(exc).__name__, detail=str(exc))])
                 state = summary['profiles'][name]
                 state['runs'].append(record)
                 status = record['status']
@@ -500,6 +649,9 @@ def publish_reports(root):
                     soak_status = status
                     if 'acceptance' in record:
                         soak_status = 'complete' if record['acceptance'] == 'passed' else 'failed_acceptance'
+                    elif status == 'complete' or (status == 'skipped_no_sweet_spot'
+                                                  and not selections[name].can_assess_soak):
+                        soak_status = 'unconfirmed'
                     state['soak_status'] = soak_status
                     statuses.add(soak_status)
                 if record.get('export_integrity') in ('missing', 'invalid', 'corrupt'):
@@ -512,10 +664,7 @@ def publish_reports(root):
                     if 'report' in record:
                         item['text'] = record['report']
                         output.write(f'\n[{name}/{phase}]\n'.encode())
-                        if record['artifact_integrity']['report'] in ('corrupt', 'missing_signature'):
-                            output.write(f"[{record['artifact_integrity']['report']} vllm-report.txt]\n".encode())
-                        else:
-                            output.write((root/record['report']).read_bytes())
+                        output.write(report_text)
                     if 'result' in record:
                         item['json'] = record['result']
                     index.append(item)
@@ -525,8 +674,10 @@ def publish_reports(root):
     for state in summary['profiles'].values():
         if state.get('selection_status') == 'committed':
             scans = [r for r in state['runs'] if r['phase'].startswith('scan-')]
-            state['selection_evidence'] = ('verified' if all(
+            state['selection_evidence'] = ('verified' if state['selection_rules_status'] == 'verified' and all(
                 r.get('artifact_integrity') == {'report': 'verified', 'result': 'verified'}
+                and (plan['schema'] != 'native_stages_v5' or r.get('setup_integrity') == 'verified')
+                and r.get('export_integrity') not in ('missing', 'invalid', 'corrupt')
                 and r['status'] not in ('invalid_stage_record', 'round_mismatch')
                 and r.get('measurement_status') in ('complete', 'failed', 'incomplete') for r in scans)
                 else 'unconfirmed')
@@ -546,7 +697,7 @@ def publish_reports(root):
             overall = 'failed'
         elif (error.get('run_id') and error['run_id'] != plan.get('run_id')):
             summary['warnings'] = ['Ignored run-error.json from another run']
-        elif plan['schema'] == 'native_stages_v4' and not error.get('run_id'):
+        elif plan['schema'] in ('native_stages_v4', 'native_stages_v5') and not error.get('run_id'):
             summary['errors'].append(dict(detail='Missing run_id in run-error.json'))
             overall = 'failed'
         else:

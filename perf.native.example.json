@@ -13,6 +13,7 @@
     "request_rate": 10,
     "burstiness": 1.0,
     "max_concurrency": 32,
-    "save_detailed": true
+    "save_detailed": true,
+    "save_result": true
   }
 }

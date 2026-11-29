@@ -1,4 +1,5 @@
 """Exercise the public CLI and count separate calls to vllm.benchmarks.serve.main."""
+import argparse
 import asyncio
 import json
 import os
@@ -12,11 +13,12 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'scripts'))
 from run_perf import main
-from test_perf_bench_serve import register
+from test_perf_bench_serve import MockSession, register
 
 
 class NativeStages(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(sys.modules, {'vllm.utils': SimpleNamespace(FlexibleArgumentParser=argparse.ArgumentParser)}))
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
@@ -39,13 +41,12 @@ class NativeStages(unittest.TestCase):
             register(p)
             p.add_argument('--metadata', nargs='*')
             p.add_argument('--dataset-path')
-            p.add_argument('--backend', default='openai')
-            for key in ('dataset-name', 'metric-percentiles', 'percentile-metrics', 'tokenizer'):
-                p.add_argument('--'+key)
-            for key in ('num-prompts', 'max-concurrency', 'ready-check-timeout-sec', 'prefix-repetition-num-prefixes'):
+            p.add_argument('--tokenizer')
+            for key in ('num-prompts', 'ready-check-timeout-sec', 'prefix-repetition-num-prefixes'):
                 p.add_argument('--'+key, type=int)
 
-        async def send(**kwargs):
+        async def send(session, **kwargs):
+            await session.post(url='http://127.0.0.1:8000/v1/completions', headers={})
             return SimpleNamespace(success=True)
 
         def benchmark(args):
@@ -73,7 +74,7 @@ class NativeStages(unittest.TestCase):
 
         async def upstream_benchmark(samples):
             for _ in samples:
-                await serve.ASYNC_REQUEST_FUNCS['chat'](pbar=None)
+                await serve.ASYNC_REQUEST_FUNCS['chat'](session=MockSession(), pbar=None)
             return {'output_lens': [self.output_length] * len(samples)}
 
         serve.benchmark = upstream_benchmark
@@ -92,6 +93,42 @@ class NativeStages(unittest.TestCase):
     def launch(self, *args):
         self.file.write_text(json.dumps(self.cfg))
         return main(['--config',str(self.file),'--output',str(self.root/'out'),*args])
+
+    def test_last_profile_invalid_before_first_dispatch(self):
+        self.cfg['profiles'].append(dict(name='invalid', vllm_bench_serve={'random_range_ratio': 1}))
+        with self.subTest(mode='validate'):
+            self.assertEqual(self.launch('--validate-only'), 1)
+        with self.subTest(mode='live'):
+            self.assertEqual(self.launch(), 1)
+        self.assertEqual(self.calls, [])
+        for root in (self.root/'out').iterdir():
+            self.assertIn('invalid: --random-range-ratio', (root/'summary.json').read_text())
+
+    def test_json_profile_overrides_one_header_and_inherits_the_others(self):
+        self.cfg['vllm_bench_serve']['header'] = ['X-Tenant=common', 'X-Route=baseline']
+        self.cfg['profiles'].append(dict(name='second', vllm_bench_serve=dict(header=['x-route=override'])))
+        serve = sys.modules['vllm.benchmarks'].serve
+        with patch.object(serve, 'main', wraps=serve.main) as call:
+            self.assertEqual(self.launch('--stage', 'connectivity'), 0)
+        self.assertEqual([args.args[0].header for args in call.call_args_list], [
+            ['X-Tenant=common', 'X-Route=baseline'], ['X-Tenant=common', 'x-route=override']])
+
+    def test_invalid_profile_header_stops_all_traffic(self):
+        for entry in ('Bad Name=demo', 'X-Route=one\ntwo', 'X-Route=value\r'):
+            self.cfg['profiles'] = [dict(name='first'), dict(name='second', vllm_bench_serve=dict(header=[entry]))]
+            with self.subTest(entry=entry):
+                self.assertEqual(self.launch('--validate-only'), 1)
+                self.assertEqual(self.launch('--stage', 'connectivity'), 1)
+                self.assertEqual(self.calls, [])
+
+    def test_gateway_header_echo_is_redacted_in_round_and_run_errors(self):
+        self.cfg['vllm_bench_serve']['header'] = ['X-Key= demo-key ', 'X-Route=demo-key-long']
+        with patch.object(sys.modules['vllm.benchmarks'].serve, 'main', side_effect=ValueError('denied demo-key-long and demo-key')):
+            self.assertEqual(self.launch('--stage', 'connectivity'), 1)
+        root = self.output()
+        for path in (root/'tiny/connectivity/summary.json', root/'run-error.json', root/'summary.json'):
+            self.assertIn('denied [REDACTED] and [REDACTED]', path.read_text())
+            self.assertNotIn('demo-key', path.read_text())
 
     def test_official_calls_and_artifacts(self):
         self.assertEqual(self.launch(), 0)
@@ -114,6 +151,30 @@ class NativeStages(unittest.TestCase):
         self.assertEqual(len(self.calls),2)
         child = json.loads((self.output()/'tiny/overload-c3-r1/summary.json').read_text())
         self.assertEqual(child['requests']['dispatched'],0)
+
+    def test_random_round_seeds_are_distinct_and_recorded(self):
+        self.cfg['vllm_bench_serve']['seed'] = 42
+        with patch('perf_native_stages.time.time_ns', return_value=123456789):
+            self.assertEqual(self.launch('--stage', 'overload'), 0)
+        seeds = [json.loads((self.output()/path/'setup.json').read_text())['options']['seed']
+                 for path, _, _ in self.calls]
+        self.assertEqual(len(set(seeds)), len(seeds))
+        self.assertTrue(all(0 <= seed < 2**32 for seed in seeds))
+        self.assertTrue(all(seed != 42 for seed in seeds))
+
+    def test_staged_argv_namespace_generates_seed(self):
+        from perf_bench_serve import prepare_argv_config
+        from perf_native_stages import run_stages
+        config = prepare_argv_config(dict(
+            bench=['--model', 'fixture', '--tokenizer', self.cfg['vllm_bench_serve']['tokenizer'],
+                   '--dataset-name', 'random', '--seed', '42'],
+            profiles=[dict(name='tiny', bench=[])], concurrency=[1],
+            requests_per_concurrency=2, soak_requests=7))
+        root = self.root/'out'/'run'
+        root.mkdir(parents=True)
+        self.assertEqual(run_stages(config, root, 'connectivity', False, {}), 'complete')
+        setup = json.loads((root/'tiny/connectivity/setup.json').read_text())
+        self.assertNotEqual(setup['options']['seed'], 42)
 
     def test_interrupt_preserves_previous_round(self):
         self.interrupt = True
@@ -179,6 +240,15 @@ class NativeStages(unittest.TestCase):
         self.assertEqual(self.launch('--validate-only'), 1)
         self.assertFalse(self.calls)
 
+    def test_invalid_later_profile_fails_before_any_traffic(self):
+        for endpoint, backend in [('/embeddings', 'openai'), ('/completions', 'openai-chat')]:
+            self.cfg['profiles'] = [dict(name='valid'), dict(name='invalid', vllm_bench_serve=dict(
+                base_url='http://localhost/gateway/v1', endpoint=endpoint, backend=backend))]
+            for flags in [('--validate-only',), ()]:
+                with self.subTest(endpoint=endpoint, flags=flags):
+                    self.assertEqual(self.launch('--stage', 'connectivity', *flags), 1)
+                    self.assertFalse(self.calls)
+
     def test_export_failure_keeps_both_artifacts_and_measurement(self):
         self.cfg['vllm_bench_serve'].update(save_result=True, result_filename='native.json')
         with patch('perf_bench_serve.export_result', side_effect=OSError('export storage failure')):
@@ -226,7 +296,7 @@ class NativeStages(unittest.TestCase):
             if path.name == 'selection.json' and where == 'before_selection':
                 kill()
             write(path, value)
-            if ((where == 'before_first' and value.get('schema') == 'native_stages_v4')
+            if ((where == 'before_first' and value.get('schema') == 'native_stages_v5')
                     or (where == 'after_selection' and path.name == 'selection.json')):
                 kill()
 
@@ -298,6 +368,44 @@ class NativeStages(unittest.TestCase):
         self.cfg['vllm_bench_serve'].update(dataset_name='sharegpt', dataset_path=str(data))
         self.assertEqual(self.launch(), 1)
         self.assertFalse(self.calls)
+
+    def test_sharegpt_checks_late_media_and_snapshot_boundaries(self):
+        from perf_stage_inputs import validate_sharegpt_media
+        dataset = self.root/'sharegpt.json'
+        snapshot = (self.root/'snapshot').resolve()
+        snapshot.mkdir()
+        media = snapshot/'image.png'
+        media.touch()
+        dataset.write_text(json.dumps([{'id': 2**80}, {'image': media.as_uri()}]))
+        validate_sharegpt_media(dataset, [snapshot])
+        with self.assertRaisesRegex(ValueError, 'row 1: external image'):
+            validate_sharegpt_media(dataset, [])
+        alias = snapshot/'outside'
+        alias.symlink_to(dataset.resolve())
+        dataset.write_text(json.dumps([{}, {'video': str(alias)}]))
+        with self.assertRaisesRegex(ValueError, 'row 1: external video'):
+            validate_sharegpt_media(dataset, [snapshot])
+
+    def test_sharegpt_invalid_media_type_after_valid_conversation(self):
+        from perf_stage_inputs import validate_sharegpt_media
+        path = self.root/'sharegpt.json'
+        row = {'conversations': [{'from': 'human', 'value': 'hello'}, {'from': 'gpt', 'value': 'hi'}]}
+        for key, value in [('image', 123), ('video', ['a.mp4']), ('image', {'bytes': 'abc'})]:
+            with self.subTest(key=key, value=value):
+                path.write_text(json.dumps([row, dict(row, **{key: value})]))
+                with self.assertRaisesRegex(ValueError, f'row 1: nonempty {key}'):
+                    validate_sharegpt_media(path, [])
+
+    def test_profiles_sharing_sharegpt_validate_media_once(self):
+        from perf_stage_inputs import freeze_inputs, validate_sharegpt_media
+        data = self.root/'sharegpt.json'
+        data.write_text('[{"conversations": []}]')
+        folder = self.root/'run'
+        folder.mkdir()
+        opts = dict(self.cfg['vllm_bench_serve'], dataset_name='sharegpt', dataset_path=str(data))
+        with patch('perf_stage_inputs.validate_sharegpt_media', wraps=validate_sharegpt_media) as check:
+            freeze_inputs(folder, {'first': dict(opts), 'second': dict(opts)}, [])
+        check.assert_called_once()
 
     def test_measurement_commit_failure_keeps_files_without_claiming_success(self):
         from run_journal import atomic_json
@@ -375,6 +483,302 @@ class NativeStages(unittest.TestCase):
         self.assertNotIn('XXXXXXXXXXXX', (root/'vllm-report.txt').read_text())
         self.check_rebuild(root)
 
+    def test_setup_seed_is_bound_to_measurement_and_selection(self):
+        self.assertEqual(self.launch(), 0)
+        root = self.output()
+        setup = root/'tiny/scan-c2/setup.json'
+        original = setup.read_bytes()
+        data = json.loads(original)
+        data['options']['seed'] = (data['options']['seed'] + 1) % (2**32)
+        setup.write_text(json.dumps(data))
+        state = self.rebuild_state()
+        point = state['profiles']['tiny']['runs'][2]
+        self.assertEqual(state['overall_status'], 'failed')
+        self.assertEqual(point['setup_integrity'], 'corrupt')
+        self.assertEqual(point['status'], 'corrupt_artifact')
+        self.assertEqual(state['profiles']['tiny']['selection_evidence'], 'unconfirmed')
+        self.assertEqual(state['profiles']['tiny']['sweet_concurrency'], 2)
+        setup.write_bytes(original)
+        self.assertEqual(self.rebuild_state()['overall_status'], 'complete')
+
+    def test_linked_setup_invalidates_only_its_round(self):
+        self.assertEqual(self.launch(), 0)
+        setup = self.output()/'tiny/scan-c2/setup.json'
+        setup.rename(setup.with_suffix('.saved'))
+        for target in ('setup.saved', 'missing', 'setup.json'):
+            with self.subTest(target=target):
+                setup.symlink_to(target)
+                state = self.rebuild_state()
+                profile = state['profiles']['tiny']
+                self.assertEqual(state['overall_status'], 'failed')
+                self.assertEqual(profile['selection_evidence'], 'unconfirmed')
+                point = profile['runs'][2]
+                self.assertEqual((point['status'], point['setup_integrity']), ('invalid_stage_record', 'invalid'))
+                self.assertEqual(profile['runs'][-1]['status'], 'complete')
+                setup.unlink()
+
+    def test_missing_setup_or_signature_fails_rebuild(self):
+        self.assertEqual(self.launch('--stage', 'connectivity'), 0)
+        folder = self.output()/'tiny/connectivity'
+        setup = folder/'setup.json'
+        original = setup.read_bytes()
+        setup.unlink()
+        point = self.rebuild_state()['profiles']['tiny']['runs'][0]
+        self.assertEqual((point['status'], point['setup_integrity']), ('missing_artifact', 'missing'))
+        setup.write_bytes(original)
+        summary_path = folder/'summary.json'
+        summary = json.loads(summary_path.read_text())
+        summary.pop('setup_signature')
+        summary_path.write_text(json.dumps(summary))
+        point = self.rebuild_state()['profiles']['tiny']['runs'][0]
+        self.assertEqual((point['status'], point['setup_integrity']), ('corrupt_artifact', 'missing_signature'))
+
+    def test_each_round_path_rejects_aliases_and_continues(self):
+        self.assertEqual(self.launch(), 0)
+        root = self.output()
+        for leaf in ('summary.json', 'vllm-result.json', 'vllm-report.txt', ''):
+            path = root/'tiny/scan-c2'/leaf
+            with self.subTest(path=path):
+                saved = path.with_name(path.name + '.original')
+                path.rename(saved)
+                path.symlink_to(saved.name)
+                state = self.rebuild_state()
+                profile = state['profiles']['tiny']
+                self.assertEqual(state['overall_status'], 'failed')
+                self.assertEqual(profile['runs'][2]['status'], 'invalid_stage_record')
+                self.assertEqual(profile['runs'][-1]['status'], 'complete')
+                self.assertEqual(profile['selection_evidence'], 'unconfirmed')
+                path.unlink()
+                saved.rename(path)
+
+    def test_selection_rules_bound_to_historical_decision(self):
+        from perf_native_stages import selection_checksum
+        self.assertEqual(self.launch(), 0)
+        root = self.output()
+        plan_path = root/'setup.json'
+        original = plan_path.read_text()
+        for change in ({'slo': {'ttft_ms': 0.1, 'tpot_ms': 1}}, {'near_peak_ratio': 0.8}):
+            with self.subTest(change=change):
+                plan_path.write_text(json.dumps(json.loads(original) | change))
+                state = self.rebuild_state()
+                profile = state['profiles']['tiny']
+                self.assertEqual(state['overall_status'], 'failed')
+                self.assertEqual(profile['sweet_concurrency'], 2)
+                self.assertEqual(profile['selection_rules_status'], 'mismatch')
+                self.assertEqual(profile['selection_evidence'], 'unconfirmed')
+                self.assertEqual(profile['soak_status'], 'unconfirmed')
+                self.assertNotIn('acceptance', profile['runs'][2])
+        plan_path.write_text(original)
+        self.assertEqual(self.rebuild_state()['profiles']['tiny']['selection_evidence'], 'verified')
+
+        # A genuine older decision has a valid checksum over its original fields.
+        path = root/'tiny/selection.json'
+        decision = json.loads(path.read_text())
+        del decision['rules'], decision['sha256']
+        path.write_text(json.dumps(dict(decision, sha256=selection_checksum(decision))))
+        state = self.rebuild_state()
+        profile = state['profiles']['tiny']
+        self.assertEqual(state['overall_status'], 'incomplete')
+        self.assertEqual(profile['soak_status'], 'unconfirmed')
+        self.assertNotIn('acceptance', profile['runs'][-1])
+        self.assertEqual(profile['sweet_concurrency'], 2)
+        self.assertEqual(profile['selection_rules_status'], 'not_recorded')
+        self.assertEqual(profile['selection_evidence'], 'unconfirmed')
+
+    def test_missing_slo_republishes_failed_report_with_measurements(self):
+        self.assertEqual(self.launch(), 0)
+        path = self.output()/'setup.json'
+        plan = json.loads(path.read_text())
+        del plan['slo']
+        path.write_text(json.dumps(plan))
+        state = self.rebuild_state()
+        profile = state['profiles']['tiny']
+        self.assertEqual(state['overall_status'], 'failed')
+        self.assertEqual(profile['soak_status'], 'unconfirmed')
+        self.assertNotIn('acceptance', profile['runs'][-1])
+        self.assertEqual(profile['runs'][-1]['measurement_status'], 'complete')
+
+    def test_missing_export_manifest_is_invalid_in_v5(self):
+        self.cfg['vllm_bench_serve'].update(save_result=True, result_filename='raw.json')
+        self.assertEqual(self.launch('--stage', 'connectivity'), 0)
+        path = self.output()/'tiny/connectivity/summary.json'
+        record = json.loads(path.read_text())
+        del record['export_files']
+        path.write_text(json.dumps(record))
+        state = self.rebuild_state()
+        self.assertEqual(state['overall_status'], 'failed')
+        point = state['profiles']['tiny']['runs'][0]
+        self.assertEqual(point['export_integrity'], 'invalid')
+        self.assertEqual(point['measurement_status'], 'complete')
+
+        from perf_bench_serve import count_checksum
+        plan_path = self.output()/'setup.json'
+        plan = json.loads(plan_path.read_text())
+        plan['schema'] = 'native_stages_v4'
+        plan_path.write_text(json.dumps(plan))
+        del record['setup_signature']
+        record['count_sha256'] = count_checksum(record)
+        path.write_text(json.dumps(record))
+        state = self.rebuild_state()
+        self.assertEqual(state['overall_status'], 'complete')
+        self.assertEqual(state['profiles']['tiny']['runs'][0]['export_integrity'], 'unverified')
+
+    def test_primary_export_required_even_with_verified_sidecar(self):
+        from perf_bench_serve import count_checksum
+        from perf_resources import artifact_signature
+        self.cfg['vllm_bench_serve'].update(save_result=True, result_dir='nested', result_filename='raw.json')
+        serve = sys.modules['vllm.benchmarks'].serve
+        def sidecar(args, result, filename):
+            Path(filename).with_suffix('.pytorch.json').write_text('{}')
+        with patch.object(serve, 'save_to_pytorch_benchmark_format', side_effect=sidecar, create=True), \
+             patch.dict(os.environ, {'SAVE_TO_PYTORCH_BENCHMARK_FORMAT': '1'}):
+            self.assertEqual(self.launch('--stage', 'connectivity'), 0)
+        folder = self.output()/'tiny/connectivity'
+        setup_path, summary_path = folder/'setup.json', folder/'summary.json'
+        setup = json.loads(setup_path.read_text())
+        primary = setup['primary_export']
+        original = json.loads(summary_path.read_text())
+        attachment = next(name for name in original['export_files'] if name != primary)
+        attachment_bytes = (folder/attachment).read_bytes()
+        (folder/attachment).unlink()
+        incomplete = dict(original['export_files'])
+        del incomplete[attachment]
+        for change in ({'export_files': incomplete}, {'export_manifest_sha256': None}):
+            summary_path.write_text(json.dumps(original | change))
+            state = self.rebuild_state()
+            point = state['profiles']['tiny']['runs'][0]
+            self.assertEqual(state['overall_status'], 'failed')
+            self.assertEqual((point['export_integrity'], point['measurement_status']), ('invalid', 'complete'))
+            (folder/attachment).write_bytes(attachment_bytes)
+        for historical in (False, True):
+            child = dict(original, export_files=dict(original['export_files']))
+            if historical:
+                del setup['primary_export'], setup['export_manifest_format']
+                del child['export_manifest_sha256']
+                setup_path.write_text(json.dumps(setup))
+                child['setup_signature'] = artifact_signature(setup_path)
+                child['count_sha256'] = count_checksum(child)
+            summary_path.write_text(json.dumps(child))
+            self.assertEqual(self.rebuild_state()['overall_status'], 'complete')
+            del child['export_files'][primary]
+            summary_path.write_text(json.dumps(child))
+            state = self.rebuild_state()
+            self.assertEqual(state['overall_status'], 'failed')
+            point = state['profiles']['tiny']['runs'][0]
+            self.assertEqual((point['export_integrity'], point['measurement_status']), ('invalid', 'complete'))
+
+    def test_rebuild_consumes_verified_report_and_result_bytes(self):
+        self.assertEqual(self.launch('--stage', 'connectivity'), 0)
+        root = self.output()
+        folder = (root/'tiny/connectivity').resolve()
+        report = folder/'vllm-report.txt'
+        result = folder/'vllm-result.json'
+        original_report = report.read_bytes()
+        original_read = Path.read_bytes
+        def replace_after_read(path):
+            data = original_read(path)
+            if path in (report, result):
+                path.write_bytes(b'replaced')
+            return data
+        with patch.object(Path, 'read_bytes', replace_after_read):
+            self.assertEqual(main(['--report-only', '--output', str(root)]), 0)
+        state = json.loads((root/'summary.json').read_text())
+        self.assertEqual(state['overall_status'], 'complete')
+        self.assertIn(original_report, (root/'vllm-report.txt').read_bytes())
+        self.assertEqual(self.rebuild_state()['overall_status'], 'failed')
+
+    def test_requested_export_cannot_be_relabelled(self):
+        for option in ('save_result', 'append_result'):
+            with self.subTest(option=option):
+                self.cfg['vllm_bench_serve'].update({option: True, 'result_filename': 'raw.json'})
+                self.assertEqual(self.launch('--stage', 'scan'), 0)
+                root = self.output()
+                folder = root/'tiny/scan-c1'
+                (folder/'exports/raw.json').unlink()
+                path = folder/'summary.json'
+                child = json.loads(path.read_text())
+                child['artifacts']['export'] = 'not_requested'
+                path.write_text(json.dumps(child))
+                state = self.rebuild_state()
+                profile = state['profiles']['tiny']
+                point = profile['runs'][1]
+                self.assertTrue(point['export_requested'])
+                self.assertEqual(point['export_integrity'], 'invalid')
+                self.assertEqual(point['measurement_status'], 'complete')
+                self.assertEqual(profile['selection_evidence'], 'unconfirmed')
+                self.assertEqual(state['overall_status'], 'failed')
+                root.rename(self.root/option)
+                del self.cfg['vllm_bench_serve'][option]
+                self.calls.clear()
+
+    def test_round_read_errors_do_not_abort_publication(self):
+        self.assertEqual(self.launch(), 0)
+        root = self.output()
+        folder = root/'tiny/scan-c1'
+        for leaf, method in [('summary.json', 'read_text'), ('setup.json', 'read_bytes'),
+                             ('vllm-result.json', 'open'), ('vllm-report.txt', 'read_bytes')]:
+            original = getattr(Path, method)
+            def unreadable(path, *args, **kwargs):
+                if path == folder/leaf:
+                    raise PermissionError(13, 'Permission denied', str(path))
+                return original(path, *args, **kwargs)
+            with self.subTest(leaf=leaf), patch.object(Path, method, unreadable):
+                state = self.rebuild_state()
+                profile = state['profiles']['tiny']
+                self.assertEqual(state['overall_status'], 'failed')
+                self.assertEqual(profile['selection_evidence'], 'unconfirmed')
+                self.assertEqual(profile['runs'][1]['status'], 'invalid_stage_record')
+                self.assertIn(leaf, profile['runs'][1]['errors'][0]['detail'])
+                self.assertEqual(profile['runs'][-1]['status'], 'complete')
+
+    def test_v4_history_rebuilds_without_setup_signature(self):
+        from perf_bench_serve import count_checksum
+        self.assertEqual(self.launch('--stage', 'connectivity'), 0)
+        root = self.output()
+        plan_path = root/'setup.json'
+        plan = json.loads(plan_path.read_text())
+        plan['schema'] = 'native_stages_v4'
+        plan_path.write_text(json.dumps(plan))
+        path = root/'tiny/connectivity/summary.json'
+        child = json.loads(path.read_text())
+        child.pop('setup_signature')
+        child['count_sha256'] = count_checksum(child)
+        path.write_text(json.dumps(child))
+        self.assertEqual(self.rebuild_state()['overall_status'], 'complete')
+
+    def test_new_round_cannot_be_downgraded_to_older_plan(self):
+        self.assertEqual(self.launch(), 0)
+        root = self.output()
+        plan_path = root/'setup.json'
+        original = json.loads(plan_path.read_text())
+        setup = root/'tiny/scan-c2/setup.json'
+        data = json.loads(setup.read_text())
+        data['options']['seed'] = (data['options']['seed'] + 1) % (2**32)
+        setup.write_text(json.dumps(data))
+        for schema in ('native_stages_v1', 'native_stages_v2', 'native_stages_v3', 'native_stages_v4'):
+            plan_path.write_text(json.dumps(dict(original, schema=schema)))
+            state = self.rebuild_state()
+            point = state['profiles']['tiny']['runs'][2]
+            self.assertEqual(state['overall_status'], 'failed', schema)
+            self.assertEqual(point['status'], 'invalid_stage_record', schema)
+            self.assertIn('conflicts', point['errors'][0]['detail'])
+
+    def test_replacing_setup_and_its_signature_breaks_measurement_binding(self):
+        from perf_resources import artifact_signature
+        self.assertEqual(self.launch('--stage', 'connectivity'), 0)
+        folder = self.output()/'tiny/connectivity'
+        setup = folder/'setup.json'
+        data = json.loads(setup.read_text())
+        data['options']['seed'] = (data['options']['seed'] + 1) % (2**32)
+        setup.write_text(json.dumps(data))
+        path = folder/'summary.json'
+        child = json.loads(path.read_text())
+        child['setup_signature'] = artifact_signature(setup)
+        path.write_text(json.dumps(child))
+        point = self.rebuild_state()['profiles']['tiny']['runs'][0]
+        self.assertEqual(point['setup_integrity'], 'verified')
+        self.assertEqual(point['status'], 'invalid_stage_record')
+
     def test_stage_directory_error_survives_rebuild(self):
         mkdir = Path.mkdir
         def fail(path, *args, **kwargs):
@@ -397,6 +801,7 @@ class NativeStages(unittest.TestCase):
         child = root/'tiny/connectivity/summary.json'
         data = json.loads(child.read_text())
         del data['artifact_signatures']
+        data.pop('setup_signature')
         child.write_text(json.dumps(data))
         for schema, expected, integrity in [('native_stages_v2','failed','missing_signature'),
                                             ('native_stages_v1','complete','unverified')]:
@@ -463,6 +868,30 @@ class NativeStages(unittest.TestCase):
         self.assertEqual((state['selection_status'], state['sweet_concurrency']), ('committed',2))
         self.assertFalse((self.output()/'tiny/soak').exists())
 
+    def test_loss_of_soak_decision_preserves_measurement_without_acceptance(self):
+        self.assertEqual(self.launch(), 0)
+        path = self.output()/'tiny/selection.json'
+        path.unlink()
+        for status in ('unconfirmed', 'invalid'):
+            if status == 'invalid':
+                path.write_text('{}')
+            profile = self.rebuild_state()['profiles']['tiny']
+            soak = profile['runs'][-1]
+            self.assertEqual((profile['selection_status'], profile['soak_status']), (status, 'unconfirmed'))
+            self.assertEqual(soak['measurement_status'], 'complete')
+            self.assertIn('p95_tpot_ms', soak['metrics'])
+            self.assertNotIn('acceptance', soak)
+
+    def test_metadata_is_redacted_only_in_config_snapshots(self):
+        metadata = ['team=review-test']
+        self.cfg['vllm_bench_serve']['metadata'] = metadata
+        serve = sys.modules['vllm.benchmarks'].serve
+        with patch.object(serve, 'main', wraps=serve.main) as called:
+            self.assertEqual(self.launch('--stage', 'connectivity'), 0)
+        self.assertEqual(called.call_args.args[0].metadata, metadata)
+        for setup in (self.output()/'tiny').rglob('setup.json'):
+            self.assertEqual(json.loads(setup.read_text())['options']['metadata'], ['[REDACTED]'])
+
     def test_edited_selection_blocks_soak_without_dispatch(self):
         import perf_native_stages
         commit = perf_native_stages.commit_selection
@@ -483,11 +912,39 @@ class NativeStages(unittest.TestCase):
         plan = json.loads((root/'setup.json').read_text())
         plan['schema'] = 'native_stages_v2'
         (root/'setup.json').write_text(json.dumps(plan))
+        for child in (root/'tiny').glob('*/summary.json'):
+            record = json.loads(child.read_text())
+            record.pop('setup_signature', None)
+            child.write_text(json.dumps(record))
         (root/'tiny/selection.json').unlink()
         state = self.rebuild_state()['profiles']['tiny']
         self.assertEqual(state['selection_status'], 'not_recorded')
         self.assertIsNone(state['sweet_concurrency'])
         self.assertEqual(state['runs'][-1]['concurrency'], 2)
+
+    def test_committed_scan_requires_final_request_counts(self):
+        self.assertEqual(self.launch('--stage', 'scan'), 0)
+        path = self.output()/'tiny/scan-c1/summary.json'
+        original = json.loads(path.read_text())
+        for status in ('unknown', 'partial', 'invalid', None):
+            with self.subTest(status=status):
+                child = dict(original)
+                if status is None:
+                    del child['request_count_status']
+                else:
+                    child['request_count_status'] = status
+                path.write_text(json.dumps(child))
+                state = self.rebuild_state()
+                profile = state['profiles']['tiny']
+                point = profile['runs'][1]
+                self.assertEqual(state['overall_status'], 'failed')
+                self.assertEqual((profile['selection_evidence'], profile['sweet_concurrency']), ('unconfirmed', 2))
+                self.assertEqual(point['status'], 'invalid_stage_record')
+                self.assertEqual(point['request_count_status'], status or 'unknown')
+                self.assertEqual(point['requests'], original['requests'])
+                self.assertNotIn('acceptance', point)
+        path.write_text(json.dumps(original))
+        self.assertEqual(self.rebuild_state()['profiles']['tiny']['selection_evidence'], 'verified')
 
     def test_wrong_committed_count_and_soak_concurrency_are_excluded(self):
         self.assertEqual(self.launch(), 0)
@@ -587,13 +1044,26 @@ class NativeStages(unittest.TestCase):
         self.assertEqual((soak['measurement_status'], soak['requests']['successful'],
                           soak['acceptance']), ('complete', 7, 'unusable_p95_tpot_ms'))
 
+    def test_text_dataset_with_audio_backend_blocks_every_profile(self):
+        self.cfg['profiles'].append(dict(name='audio', vllm_bench_serve=dict(
+            backend='openai-audio', endpoint='/v1/audio/transcriptions')))
+        for flags in (['--validate-only'], []):
+            self.assertEqual(self.launch(*flags), 1)
+            self.assertFalse(self.calls)
+
     def test_random_mm_requires_chat_before_any_probe(self):
         self.cfg['profiles'].append(dict(name='bad', vllm_bench_serve=dict(dataset_name='random-mm')))
         for flags in (['--validate-only'], []):
             self.assertEqual(self.launch(*flags), 1)
             self.assertFalse(self.calls)
-        self.cfg['profiles'][1]['vllm_bench_serve']['backend'] = 'openai-chat'
-        self.assertEqual(self.launch('--validate-only'), 0)
+        self.cfg['profiles'][1]['vllm_bench_serve'].update(backend='openai-chat', endpoint='/v1/chat/completions')
+        # This suite stubs the vLLM parser and modules. Supply its static sampler contract as well.
+        from unittest.mock import Mock
+        datasets = ModuleType('vllm.benchmarks.datasets')
+        datasets.RandomMultiModalDataset = Mock()
+        with patch.dict(sys.modules, {'vllm.benchmarks.datasets': datasets}):
+            self.assertEqual(self.launch('--validate-only'), 0)
+        datasets.RandomMultiModalDataset.return_value.get_mm_item_sampling_params.assert_called_once()
 
     def test_invalid_leaf_does_not_hide_healthy_rounds(self):
         self.assertEqual(self.launch(), 0)
@@ -629,7 +1099,7 @@ class NativeStages(unittest.TestCase):
     def test_late_profile_invalid_burstiness_prevents_all_traffic(self):
         opts = dict(burstiness=0)
         self.cfg['profiles'].append(dict(name='later', vllm_bench_serve=opts))
-        for value in (0, -1):
+        for value in (0, -1, 'nan', 'inf'):
             opts['burstiness'] = value
             for flags in (['--validate-only'], []):
                 self.assertEqual(self.launch(*flags), 1)

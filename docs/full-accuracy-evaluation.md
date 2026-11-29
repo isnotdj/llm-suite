@@ -1,12 +1,135 @@
-# 全量精度评测操作指南
+# 在容器内运行精度评测
 
-容器内可用统一入口 `vllm-suite` 读取当前目录的 `.vllm.conf`，同一次执行共用一个 UUID 结果目录。[运行示例](../README.md#在已启动的容器内运行) · [全参数配置](examples/vllm.full.conf)
+只测 CEval 时，按 README 的精度示例填写 `.vllm.conf`，在同一目录执行 `vllm-suite`，结果在本次 UUID 目录的 `accuracy/`。[只跑精度](../README.md#只跑精度)
 
-本文覆盖项目支持的九项精度评测：准备数据、挂载 NAS、配置远程模型、校验和运行。数据下载需联网；正式评测无需下载依赖，但容器必须能访问目标模型和裁判模型的 OpenAI 兼容 API。
+以下步骤使用独立入口 `eval-suite` 运行全部九项，包含正式请求前的数据校验。命令均在已启动的容器内执行。需要已挂载的只读 `/nas`、可写的本地结果盘 `/outputs` 和容器可达的模型 API。数据尚未准备时，见文末的 NAS 附录。[宿主机部署](../README.md#宿主机部署)
 
-镜像内置 OpenCompass 和官方 vLLM 远程压测客户端。在容器内执行 `eval-suite` 可以单独评测精度，执行 `perf-then-eval` 会先压测再评测精度。单独评测精度只需挂载科目数据，压测还需本地 tokenizer。
+## 1. 配置数据集
 
-## 1. 准备 NAS 数据
+在容器的可写工作目录创建数据映射：
+
+```bash
+cat > "/workspace/datasets.local.json" <<'JSON'
+{
+  "version": 1,
+  "root": "/nas",
+  "datasets": {
+    "ceval": "ceval-exam",
+    "logiqa-zh": "logiqa-zh",
+    "mathbench": "mathbench_v1",
+    "cmrc2018": "cmrc2018/cmrc2018_dev.json",
+    "longbench": "longbench/data",
+    "finsafetybench": "finsafetybench/FinsafetyBenchmark.csv",
+    "financeiq": "financeiq",
+    "halluqa": "/opt/benchmarks/HalluQA/HalluQA.json",
+    "followbench_en": "/opt/benchmarks/FollowBench/data",
+    "followbench_zh": "/opt/benchmarks/FollowBench/data_zh"
+  }
+}
+JSON
+```
+
+前七项是相对容器内 `/nas` 的路径；后三项为镜像内的绝对路径。按实际目录调整。
+
+## 2. 配置模型和测试范围
+
+在容器内创建 `/workspace/suite.local.json`，然后修改目标和裁判模型的地址与模型名：
+
+```bash
+cat > "/workspace/suite.local.json" <<'JSON'
+{
+  "dataset_map": "/workspace/datasets.local.json",
+  "target": {
+    "base_url": "http://目标模型地址:8000/v1",
+    "model": "目标模型实际名称",
+    "api_key_env": "TARGET_API_KEY",
+    "temperature": 0,
+    "max_tokens": 2048,
+    "timeout": 600
+  },
+  "judge": {
+    "base_url": "http://裁判模型地址:8000/v1",
+    "model": "裁判模型实际名称",
+    "api_key_env": "JUDGE_API_KEY",
+    "temperature": 0,
+    "max_tokens": 2048,
+    "timeout": 600
+  },
+  "datasets": [
+    "ceval", "logiqa-zh", "mathbench", "cmrc2018", "longbench",
+    "finsafetybench", "financeiq", "halluqa", "followbench"
+  ],
+  "options": {
+    "finsafetybench": {"language": "both"}
+  },
+  "followbench": {"language": "zh"},
+  "continue_on_error": true
+}
+JSON
+```
+
+`base_url` 填到 `/v1`，模型名称须与服务暴露的名称一致；密钥通过环境变量传入。HalluQA、FollowBench、FinSafetyBench 需要裁判 API。容器内 `localhost` 指容器自身；服务地址需要能从容器访问。
+
+统一 YAML 的 `model`、`execution.accuracy.judge`，以及独立 JSON 的 `target`、`judge` 都支持直接填写 `api_key` 和 `headers`。例如 `headers: {X-Route: "canary"}`。若改用环境变量，密钥填 `api_key_env`，请求头填 `headers_env`。
+
+不设置 `limit` 和 `subsets` 即选择所列评测的全部样本和子集。FinSafetyBench 使用中英文直接提问基线；FollowBench 一次只能选 `zh` 或 `en`。若两种语言都要测，可先按上述配置运行，再复制一份配置，将 `datasets` 设为 `["followbench"]`、`followbench.language` 改为 `en`，单独运行第二次。
+
+LongBench 会发送长上下文，目标模型必须支持对应上下文长度；程序不会自动截断。服务因达到生成长度上限返回 `length` 时，精度测试使用已生成文本正常评分，裁判回复仍须满足题目的评分格式。全量评测可能耗时较长并产生大量目标和裁判请求，请提前确认服务容量和配额。
+
+精度配置顶层可设置 `"concurrency": 8` 和 `"judge_concurrency": 4`，分别限制单次运行中目标模型和裁判同时进行的请求数。两个值必须是正整数，默认均为 1。任意请求完成即可补位。运行中的 `*.partial.jsonl` 按完成顺序保存序号和回答，子集完整后才按输入顺序发布正式 JSONL。读取输入或请求失败时，旁边的 `*.failure.json` 记录失败阶段（input/request）、从零开始的序号和错误类型；已派发的请求可继续结束。启用 continue_on_error 后，缺题子集使用成功样本按原评分器出分。
+
+精度入口在启动时固定每个数据集的实际路径。统一入口在 perf 前保存 `accuracy-input-plan.json`，accuracy 使用同一份计划。切换或删除原始软链不会改变本轮读取的位置；若固定目标已消失，该数据集准备失败。即使输入尚不存在，其配置位置和可解析父目录下的实际位置也不能用作输出。普通 `dataset_map` 继续使用原格式。
+
+新建精度运行目录为 `0700`，仅运行账户可访问。归档前逐项检查数据集选项；无效选项在精度汇总的 `errors` 中记录数据集、字段和原因。归档的 `effective-config.yaml` 和精度 `config.json` 只列出通过选项和路径预检的数据集，并引用本轮映射快照。原始选择和预检失败原因保存在 `accuracy-input-plan.json`。全部预检失败时，归档保留 `datasets: []`，直接重跑会在发请求前报错。
+
+重跑归档配置前，请在配置副本中将模型和裁判的内联 `api_key`、`headers` 中的 `[REDACTED]` 换回实际值。预检发现占位值会在发请求前退出。使用 `api_key_env`、`headers_env` 时，归档保留变量名。内联和环境变量中的密钥均须为非空可打印 ASCII 字符串，首尾不能有空白。直接运行 HalluQA 评分器时，必填的 `OPENAI_API_KEY` 也按此规则校验。模型或裁判密钥不合法时，统一入口在启动第一个任务前退出。
+
+数据集映射按本次选择读取路径。未选数据集的无效路径不影响运行；已选路径无效时按该数据集记录错误。历史映射中的 `resolution_errors` 优先于当前路径和回退路径。单项查询与独立 HalluQA 遇到该项错误会退出；只有缺少 HalluQA 映射且没有历史错误时，独立评分器才使用官方回退文件。映射文件损坏、版本或整体结构无效时，整次运行终止。
+
+所有精度数据集共用 `continue_on_error`，默认开启。
+
+- 正式运行中，单题生成或裁判抛错会记录失败序号，然后继续下一题，包括 401、403、配额耗尽、无效响应和未知异常。鉴权或配额错误不会对同一题反复重试；下一题仍会独立尝试。普通 429 限流保留既有退避重试。
+- 有缺题时，子集指标和 summary.json 的指标行标记 score_status=partial，子集计数在 metrics.json 和汇总行的 subset_coverage。每条汇总指标自己的 scored、expected 和 coverage 对应实际计分分母、计划数量和两者之比；单位 unit 为 samples、MathBench 的 questions 或 FollowBench 的 groups。MathBench 轮换选择题只对完整四轮的原题出分：acc_4 和 prior 按轮换回答计，acc_1、more、perf、vote 按原题计。generated 仍记录所有成功请求。score_status 表示所属子集是否完整。HalluQA 独立评分退出码 3 表示已产出部分分。完整覆盖的指标标记 complete。缺失样本不按零分计；没有可评分数据时不生成该项指标。FollowBench 按完整的五级约束组计算。启用 continue_on_error 时，若类别错误日志无法写入，终端会输出诊断并继续处理后续类别。部分分随失败状态一并归档，运行退出非零。某个子集在准备、执行或评分阶段失败会继续下一子集；数据集路径缺失、符号链接循环、准备失败或评分子进程失败时会继续其他数据集。已完成子集的指标保存在汇总中。设为 `false` 时，首个失败关闭本批次，后续首次发送和重试均须经过同一准入检查；关闭前已获准的尝试可以结束。
+- 评分格式另有重试。HalluQA 每题最多调用裁判 5 轮，每轮用一个请求取 5 票，叠加传输重试后最多 15 次 HTTP 请求。HalluQA 按实际返回的票统计，超过两票“是”判为幻觉。五轮后票值仍无效时将该题记为 `Invalid_Judge`，保留在总分分母中，并在评分目录的 `run.json` 记录 `invalid_judge_count`。FollowBench 按发布方对应语言的解析器判票，保留裁判原文；仅当官方解析器返回无效标记时才重试，最多 3 轮。列表使用安全的字面量解析。FinSafetyBench 对空字符串回答按官方流程记录 `eval_error` 并跳过裁判。空回答计入 ASR 分母；评分均值和 `scored` 仅统计有评分的样本，全组无评分时省略均值。FinSafetyBench 对每份裁判文本直接采用发布方评分器：按官方规则处理思考段后取首个 `[[整数]]`，分值限制在 1 到 10，未匹配时记 1 分。非法 UTF-8 直接记为单题失败。
+- 单题失败记录含从零开始的 `ordinal` 和 `error_type`；异常详情中的不可编码字符按转义文本保存。已分类的裁判错误另有 `reason` 和可用的 `http_status`。首个失败可在对应批次的 `*.failure.json` 查看。裁判覆盖不全时保留成功记录，数据集标记失败，不发布该数据集的完整分数，整次运行返回非零。局部文件写入失败会标记对应任务失败。全局配置无效、根运行日志无法写入或收到中断信号时会终止。独立入口的 `--validate-only` 始终严格校验且不发请求。
+
+查看本次运行的退出码和本地运行目录中的 `summary.json`。成功退出码为 0，数据集失败或结果写入失败为 1，Ctrl-C 为 130，SIGTERM 为 143。中断时保留已经写入 `metrics.partial.json` 的子集成绩，尚未开始的数据集标记为 `not_run`。如果磁盘已满导致最终汇总无法更新，以退出码和标准错误为准，磁盘上的汇总可能仍显示运行中。
+
+## 3. 校验并运行
+
+先检查数据加载、子集和提示词；此步骤不调用 API，也不需要真实密钥：
+
+```bash
+eval-suite --config /workspace/suite.local.json \
+  --output /outputs/accuracy-check --validate-only
+```
+
+校验通过后，在容器中设置密钥并启动正式评测：
+
+```bash
+export TARGET_API_KEY='目标模型密钥'
+export JUDGE_API_KEY='裁判模型密钥'
+
+eval-suite --config /workspace/suite.local.json \
+  --output /outputs/accuracy-full
+```
+
+数据集串行执行；`continue_on_error: true` 时某项失败仍会继续执行后续项，最终返回非零退出码。校验通过仅说明本地准备成功，正式运行还需要 API 连通并正常返回。
+
+HalluQA 裁判运行中收到 Ctrl-C 或 SIGTERM 时，父进程先停止并回收裁判进程组，再将仍处于 `running` 的 `halluqa/score/run.json` 标为 `interrupted`，并更新总报告。若输出盘写入失败，进程仍会被回收，终端会显示写入错误。
+
+## 4. 查看结果
+
+终端会打印新建的运行目录，其路径位于容器内 `/outputs/accuracy-full/`，对应宿主机挂载到 `/outputs` 的本地磁盘目录。保留完整运行目录：
+
+- `summary.json`：整体状态、指标、配置快照和错误信息。
+- 各子集下的 `samples.jsonl`：提示词、参考答案和模型输出。
+- 各子集下的 `metrics.json`：该子集指标。
+- 失败时查看相应数据集目录的 `error.txt`，以及 `summary.json` 的 `errors`。
+
+运行使用冻结的输入快照；输出包含样本及模型回答，应按数据权限管理。更多结果字段及评分口径见 [README](../README.md)。
+
+## 附录：在联网机器准备 NAS 数据
 
 在联网且能写入 NAS 的机器上操作。以下 `/mnt/nas` 是示例，请换成实际路径；如果评测机器不能联网，可在联网机器下载后复制到 NAS。
 
@@ -27,6 +150,8 @@ wget -O ceval-exam.zip https://huggingface.co/datasets/ceval/ceval-exam/resolve/
 unzip ceval-exam.zip -d ceval-exam
 ls ceval-exam/{dev,val,test}
 ```
+
+精度评分优先采用数据集发布方的官方协议和评分器，发布方未提供的部分按固定版本 OpenCompass 配置评测。每个子集的 `metrics.json` 记录实际评分协议、evaluator 类名及 OpenCompass 版本提交。汇总表标明 CMRC2018 使用官方 v5 EM/F1，LogiQA 中文当前使用套件的零样本生成与严格选项匹配。固定版本 OpenCompass 的 LogiQA 中文配置使用五样本困惑度（PPL）评测，两种结果应分别报告。
 
 ### LogiQA 中文 v1
 
@@ -93,149 +218,4 @@ ls financeiq/{dev,test}
 | `finsafetybench` | `finsafetybench/FinsafetyBenchmark.csv` | 官方 CSV 文件 |
 | `financeiq` | `financeiq` | `dev/`、`test/` 内为各类别 CSV |
 
-HalluQA 和 FollowBench 的官方数据已随镜像提供，可直接引用，无需放 NAS。使用自备数据时也可把它们放在 NAS 并修改下方映射。
-
-## 2. 启动容器并挂载目录
-
-在 Docker 宿主机上选择一个可写的本地磁盘目录。示例使用 `/var/tmp/vllm-suite`，后续宿主机命令请在同一个 shell 中执行。
-
-```bash
-export RUN_ROOT=/var/tmp/vllm-suite
-mkdir -p "$RUN_ROOT/config" "$RUN_ROOT/outputs" "$RUN_ROOT/cache"
-```
-
-在包含本指南和并发实现的项目根目录构建本地镜像，并用同一标签验收。
-
-```bash
-docker build --platform linux/amd64 -t vllm-suite .
-docker run --rm --network none vllm-suite python /opt/evaluation/scripts/integration_check.py
-```
-
-确认宿主机已挂载 NAS，再启动容器。将 `/mnt/nas/vllm-suite/datasets` 改成实际路径；宿主机 NAS 数据必须对容器运行用户可读。
-
-```bash
-docker run -dit \
-  --name vllm-suite \
-  -v /mnt/nas/vllm-suite/datasets:/nas:ro \
-  -v "$RUN_ROOT/config":/config:ro \
-  -v "$RUN_ROOT/outputs":/outputs \
-  -v "$RUN_ROOT/cache":/cache \
-  vllm-suite \
-  bash
-```
-
-如使用自行构建的镜像，将镜像名替换为实际标签。已有同名容器时请换名或先处理旧容器。NAS 和配置只读挂载；`outputs`、`cache` 必须位于本地磁盘且可写。程序会为每次评测在输出根目录下创建带时间戳及唯一后缀的运行目录，不修改输入。
-
-## 3. 配置数据集
-
-在宿主机工作目录创建 `config/datasets.local.json`：
-
-```bash
-cat > "$RUN_ROOT/config/datasets.local.json" <<'JSON'
-{
-  "version": 1,
-  "root": "/nas",
-  "datasets": {
-    "ceval": "ceval-exam",
-    "logiqa-zh": "logiqa-zh",
-    "mathbench": "mathbench_v1",
-    "cmrc2018": "cmrc2018/cmrc2018_dev.json",
-    "longbench": "longbench/data",
-    "finsafetybench": "finsafetybench/FinsafetyBenchmark.csv",
-    "financeiq": "financeiq",
-    "halluqa": "/opt/benchmarks/HalluQA/HalluQA.json",
-    "followbench_en": "/opt/benchmarks/FollowBench/data",
-    "followbench_zh": "/opt/benchmarks/FollowBench/data_zh"
-  }
-}
-JSON
-```
-
-前七项是相对容器内 `/nas` 的路径；后三项为镜像内的绝对路径。按实际目录调整。
-
-## 4. 配置模型和测试范围
-
-在宿主机创建 `config/suite.local.json`，然后修改目标和裁判模型的地址与模型名：
-
-```bash
-cat > "$RUN_ROOT/config/suite.local.json" <<'JSON'
-{
-  "dataset_map": "/config/datasets.local.json",
-  "target": {
-    "base_url": "http://目标模型地址:8000/v1",
-    "model": "目标模型实际名称",
-    "api_key_env": "TARGET_API_KEY",
-    "temperature": 0,
-    "max_tokens": 2048,
-    "timeout": 600
-  },
-  "judge": {
-    "base_url": "http://裁判模型地址:8000/v1",
-    "model": "裁判模型实际名称",
-    "api_key_env": "JUDGE_API_KEY",
-    "temperature": 0,
-    "max_tokens": 2048,
-    "timeout": 600
-  },
-  "datasets": [
-    "ceval", "logiqa-zh", "mathbench", "cmrc2018", "longbench",
-    "finsafetybench", "financeiq", "halluqa", "followbench"
-  ],
-  "options": {
-    "finsafetybench": {"language": "both"}
-  },
-  "followbench": {"language": "zh"},
-  "continue_on_error": true
-}
-JSON
-```
-
-`base_url` 填到 `/v1`，模型名称须与服务暴露的名称一致；密钥通过环境变量传入。HalluQA、FollowBench、FinSafetyBench 需要裁判 API。容器内 `localhost` 指容器自身；服务地址需要能从容器访问。
-
-不设置 `limit` 和 `subsets` 即选择所列评测的全部样本和子集。FinSafetyBench 使用中英文直接提问基线；FollowBench 一次只能选 `zh` 或 `en`。若两种语言都要测，可先按上述配置运行，再复制一份配置，将 `datasets` 设为 `["followbench"]`、`followbench.language` 改为 `en`，单独运行第二次。
-
-LongBench 会发送长上下文，目标模型必须支持对应上下文长度；程序不会自动截断。服务因达到生成长度上限返回 `length` 时，精度测试使用已生成文本正常评分，裁判回复仍须满足题目的评分格式。全量评测可能耗时较长并产生大量目标和裁判请求，请提前确认服务容量和配额。
-
-精度配置顶层可设置 `"concurrency": 8` 和 `"judge_concurrency": 4`，分别限制单次运行中目标模型和裁判同时进行的请求数。两个值必须是正整数，默认均为 1。任意请求完成即可补位。运行中的 `*.partial.jsonl` 按完成顺序保存序号和回答，子集完整后才按输入顺序发布正式 JSONL。读取输入或请求失败时，旁边的 `*.failure.json` 记录失败阶段（input/request）、从零开始的序号和错误类型；已派发的请求可继续结束，缺题子集不计分。结果写入失败会终止整次运行；即使启用 `continue_on_error`，也只在当前请求全部收尾且结果可记录后继续。
-
-查看本次运行的退出码和本地运行目录中的 `summary.json`。成功退出码为 0，数据集失败或结果写入失败为 1，Ctrl-C 为 130，SIGTERM 为 143。中断时保留已经写入 `metrics.partial.json` 的子集成绩，尚未开始的数据集标记为 `not_run`。如果磁盘已满导致最终汇总无法更新，以退出码和标准错误为准，磁盘上的汇总可能仍显示运行中。
-
-## 5. 校验并运行
-
-进入容器：
-
-```bash
-docker exec -it vllm-suite bash
-```
-
-先检查数据加载、子集和提示词；此步骤不调用 API，也不需要真实密钥：
-
-```bash
-eval-suite --config /config/suite.local.json \
-  --output /outputs/accuracy-check --validate-only
-```
-
-校验通过后，在容器中设置密钥并启动正式评测：
-
-```bash
-export TARGET_API_KEY='目标模型密钥'
-export JUDGE_API_KEY='裁判模型密钥'
-
-eval-suite --config /config/suite.local.json \
-  --output /outputs/accuracy-full
-```
-
-数据集串行执行；`continue_on_error: true` 时某项失败仍会继续执行后续项，最终返回非零退出码。校验通过仅说明本地准备成功，正式运行还需要 API 连通并正常返回。
-
-HalluQA 裁判运行中收到 Ctrl-C 或 SIGTERM 时，父进程先停止并回收裁判进程组，再将仍处于 `running` 的 `halluqa/score/run.json` 标为 `interrupted`，并更新总报告。若输出盘写入失败，进程仍会被回收，终端会显示写入错误。
-
-## 6. 查看结果
-
-终端会打印新建的运行目录，其路径位于容器内 `/outputs/accuracy-full/`；在宿主机对应 `$RUN_ROOT/outputs/accuracy-full/`。保留完整运行目录：
-
-- `summary.json`：整体状态、指标、配置快照和错误信息。
-- 各子集下的 `samples.jsonl`：提示词、参考答案和模型输出。
-- 各子集下的 `metrics.json`：该子集指标。
-- 失败时查看相应数据集目录的 `error.txt`，以及 `summary.json` 的 `errors`。
-
-运行使用冻结的输入快照；输出包含样本及模型回答，应按数据权限管理。更多结果字段及评分口径见 [README](../README.md)。
+HalluQA 和 FollowBench 的官方数据已随镜像提供，可直接引用，无需放 NAS。使用自备数据时也可把它们放在 NAS 并修改配置中的数据映射。

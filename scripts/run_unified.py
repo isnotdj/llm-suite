@@ -8,12 +8,14 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
+
+from perf_bench_serve import canonical_option
 from uuid import uuid4
 
 import yaml
 
-from run_inputs import check_output, require_local_output
+from run_inputs import check_output, create_private_directory, require_local_output, write_console
 from run_journal import atomic_json
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -21,6 +23,13 @@ STAGES = ('all', 'connectivity', 'scan', 'overload', 'soak', 'single')
 
 
 class ConfigLoader(yaml.SafeLoader):
+    def construct_object(self, node, deep=False):
+        try:
+            return super().construct_object(node, deep=deep)
+        except (ValueError, TypeError, KeyError, OverflowError, IndexError, AttributeError):
+            # Explicit scalar tags can raise Python exceptions containing their input.
+            raise yaml.constructor.ConstructorError(None, None, 'Invalid YAML value', node.start_mark) from None
+
     def compose_mapping_node(self, anchor):
         node = super().compose_mapping_node(anchor)
         # Check keys before SafeLoader expands YAML merge keys.
@@ -30,7 +39,7 @@ class ConfigLoader(yaml.SafeLoader):
                 raise ValueError(f'Expected a string key at line {key.start_mark.line + 1}')
             name = key.value
             if name in seen:
-                raise ValueError(f'Duplicate YAML key {name!r} at line {key.start_mark.line + 1}')
+                raise ValueError(f'Duplicate YAML key at line {key.start_mark.line + 1}')
             seen.add(name)
         return node
 
@@ -43,15 +52,18 @@ def block(value, allowed, name):
 
 def role(value, judge=False):
     defaults = dict(temperature=0, timeout=60, max_tokens=1024 if judge else 2048)
-    fields = {'name', 'base_url', 'api_key_env', *defaults}
+    fields = {'name', 'base_url', 'api_key', 'api_key_env', 'headers', 'headers_env', *defaults}
     if not judge:
         fields.add('tokenizer')
     conf = defaults | block(value, fields, 'judge' if judge else 'model')
     for key in ('name', 'base_url', *(k for k in ('api_key_env', 'tokenizer') if k in conf)):
         if not isinstance(conf.get(key), str) or not conf[key].strip():
             raise ValueError(f'Missing or invalid model field {key}')
-    if 'api_key_env' in conf and not os.environ.get(conf['api_key_env']):
-        raise ValueError(f'Missing environment variable {conf["api_key_env"]}')
+    from run_suite import api_key
+    name = 'judge' if judge else 'model'
+    key = api_key(conf, name)
+    if 'api_key_env' in conf and key is None:
+        raise ValueError(f'{name}.api_key_env refers to an unset environment variable')
     return conf
 
 
@@ -62,11 +74,13 @@ def argv(value):
 
 
 def performance(value, model):
+    from run_suite import accuracy_headers
+
     defaults = json.loads((PROJECT/'perf.example.json').read_text())
-    profiles = [dict(name=p['name'], bench=[arg for k,v in p['vllm_bench_serve'].items()
-               for arg in ('--'+k.replace('_','-'), str(v))]) for p in defaults.pop('profiles')]
+    profile_defaults = defaults.pop('profiles')
     defaults.pop('vllm_bench_serve')
     conf = block(value, {*defaults, 'bench', 'profiles', 'stage', 'immutable_snapshots'}, 'perf')
+    common = argv(conf.get('bench', []))
     stage = conf.get('stage', 'all')
     if stage not in STAGES:
         raise ValueError(f'Unknown perf stage {stage}')
@@ -74,7 +88,28 @@ def performance(value, model):
         raise ValueError('single accepts only stage and bench')
     if stage != 'single':
         conf['slo'] = defaults['slo'] | block(conf.get('slo', {}), defaults['slo'], 'perf.slo')
-        conf = defaults | dict(immutable_snapshots=[], profiles=profiles) | conf
+        if 'profiles' not in conf:
+            parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
+            parser.add_argument('--dataset-name', default='random')
+            try:
+                dataset, _ = parser.parse_known_args([canonical_option(token) for token in common])
+            except argparse.ArgumentError as exc:
+                raise ValueError(str(exc)) from exc
+            if dataset.dataset_name != 'random':
+                raise ValueError('Set perf.profiles explicitly for a staged non-random dataset')
+            common_flags = {canonical_option(arg).partition('=')[0] for arg in common if arg.startswith('--')}
+            if '--random-input-len' in common_flags:
+                raise ValueError('Set profiles explicitly to change --random-input-len in a staged run')
+            profiles = []
+            for profile in profile_defaults:
+                bench = []
+                for key, default in profile['vllm_bench_serve'].items():
+                    flag = '--' + key.replace('_', '-')
+                    if flag != '--random-output-len' or flag not in common_flags:
+                        bench.extend([flag, str(default)])
+                profiles.append(dict(name=profile['name'], bench=bench))
+            conf['profiles'] = profiles
+        conf = defaults | dict(immutable_snapshots=[]) | conf
         if not isinstance(conf['profiles'], list) or not conf['profiles']:
             raise ValueError('perf.profiles requires a nonempty list')
         conf['profiles'] = [block(p, ('name','bench'), 'profile') for p in conf['profiles']]
@@ -84,39 +119,35 @@ def performance(value, model):
                 raise ValueError('Every profile requires a name')
     conf['stage'] = stage
     default_args = ['--backend', 'openai-chat', '--dataset-name', 'random', '--seed', '42']
-    conf['bench'] = default_args + argv(conf.get('bench', []))
+    conf['bench'] = default_args + common
     prefix = ['--model', model['name']]
     if model.get('tokenizer'):
         prefix += ['--tokenizer', model['tokenizer']]
     payload = {k:v for k,v in conf.items() if k != 'stage'}
     payload['model_api_url'] = model['base_url']
+    payload['model_headers'] = accuracy_headers(model)
     payload['bench'] = prefix + conf['bench']
     return conf, payload
 
 
-def bench_inputs(payload):
-    # Protect every named input before the first directory is created. The
-    # native worker subsequently validates the effective argv with vLLM.
-    paths = list(payload.get('immutable_snapshots', []))
-    for part in [payload, *payload.get('profiles', [])]:
-        flag = ''
-        for token in part['bench']:
-            if token.startswith('--'):
-                flag, sep, value = token.partition('=')
-                if not sep:
-                    continue
-            else:
-                value = token
-            if flag in ('--tokenizer', '--model', '--dataset-path', '--lora-modules'):
-                paths.append(value)
-                if flag != '--lora-modules':
-                    flag = ''
-    return paths
+def inspect_performance(payload):
+    worker = Path(__file__).resolve().with_name('perf_bench_serve.py')
+    native = Path('/opt/native-bench/bin/python')
+    with TemporaryFile() as manifest:
+        result = subprocess.run([str(native) if native.is_file() else sys.executable, str(worker), str(manifest.fileno())],
+                                input=json.dumps(payload).encode(), pass_fds=(manifest.fileno(),),
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if result.returncode:
+            raise ValueError(f'Native performance preflight exited with status {result.returncode}')
+        manifest.seek(0)
+        reply = json.load(manifest)
+        if 'error' in reply:
+            raise ValueError(reply['error'])
+        return reply
 
 
 def accuracy(value, model, config_dir, *, before_perf=False):
-    from dataset_mapping import read_mapping
-    from run_suite import preflight
+    from run_suite import accuracy_headers, input_plan, path_failure, validated_accuracy
     defaults = dict(datasets=['ceval'], concurrency=1, judge_concurrency=1, continue_on_error=True,
                     followbench={'language':'en'}, options={}, dataset_map=str(PROJECT/'dataset-map.default.json'))
     conf = defaults | block(value, {*defaults, 'judge'}, 'accuracy')
@@ -127,40 +158,55 @@ def accuracy(value, model, config_dir, *, before_perf=False):
     elif isinstance(conf['datasets'], list) and set(conf['datasets']) & {'finsafetybench', 'halluqa', 'followbench'}:
         raise ValueError('Selected dataset requires execution.accuracy.judge')
     def api(item):
-        return {**{k:v for k,v in item.items() if k not in ('name','tokenizer')}, 'model':item['name'],
-                'api_key_env':item.get('api_key_env','OPENAI_API_KEY')}
-    conf['followbench'] = block(conf['followbench'], ('language',), 'accuracy.followbench')
-    if not isinstance(conf['options'], dict) or any(not isinstance(v, dict) for v in conf['options'].values()):
-        raise ValueError('accuracy.options requires a mapping of dataset options')
-    if conf['options'].get('finsafetybench', {}).get('language','both') not in ('en','zh','both'):
-        raise ValueError('FinSafetyBench language must be en, zh or both')
-    payload = dict(conf, target=api(model), judge=api(conf.get('judge', model)))
-    pinned = preflight(payload, read_mapping(mapping))
-    if before_perf:
+        result = {k:v for k,v in item.items() if k not in ('name','tokenizer')}
+        if 'api_key' not in result:
+            result.setdefault('api_key_env', 'OPENAI_API_KEY')
+        return dict(result, model=item['name'])
+    payload, option_errors = validated_accuracy(dict(conf, target=api(model), judge=api(conf.get('judge', model))))
+    conf['options'] = payload['options']
+    if 'followbench' not in payload:
+        conf.pop('followbench', None)
+    for key in ('target', 'judge'):
+        accuracy_headers(payload[key])
+    plan = input_plan(payload, mapping, option_errors)
+    if not conf['continue_on_error']:
+        for entry in plan.values():
+            if 'error' in entry:
+                raise path_failure(entry['error'])
+    if before_perf and not conf['continue_on_error']:
         from compass_runner import load_configs
         for name in conf['datasets']:
             opts = dict(conf['options'].get(name, {}))
-            key = name
             if name == 'followbench':
                 opts.update(conf['followbench'])
-                key += '_' + opts.get('language','en')
-            load_configs(name, pinned[key], opts)
-    return conf, payload, pinned
+            load_configs(name, plan[name]['path'], opts)
+    return conf, payload, plan
 
 
-def redact(conf):
+def redact(conf, public_flags=()):
+    from run_suite import public_role
     safe = deepcopy(conf)
+    if 'model' in safe:
+        safe['model'] = public_role(safe['model'])
+    accuracy_conf = safe['execution'].get('accuracy', {})
+    if 'judge' in accuracy_conf:
+        accuracy_conf['judge'] = public_role(accuracy_conf['judge'])
     perf = safe['execution'].get('perf', {})
-    for part in [perf, *perf.get('profiles', [])]:
-        sensitive = False
+    def redact_bench(part, sensitive):
         for i, token in enumerate(part.get('bench', [])):
             if token.startswith('--'):
                 flag, eq, _ = token.partition('=')
-                sensitive = flag in ('--header','--metadata','--base-url','--endpoint')
+                sensitive = canonical_option(flag) not in public_flags
                 if sensitive and eq:
                     part['bench'][i] = flag+'=[REDACTED]'
             elif sensitive:
                 part['bench'][i] = '[REDACTED]'
+        return sensitive
+
+    # Each profile continues the same common argv independently.
+    common_sensitive = redact_bench(perf, False)
+    for profile in perf.get('profiles', []):
+        redact_bench(profile, common_sensitive)
     return safe
 
 
@@ -175,7 +221,7 @@ def invoke(command, env):
 
 
 def execute(args):
-    from run_suite import validate_config
+    from run_suite import api_key, archived_accuracy, validate_config
     source = args.config.resolve(strict=True)
     cfg = block(yaml.load(source.read_text(), Loader=ConfigLoader), ('model','execution'), 'config')
     model = role(cfg.get('model'))
@@ -187,18 +233,26 @@ def execute(args):
     effective = dict(model=model, execution={})
     payloads = {}
     inputs = [source, model.get('tokenizer')]
+    public_flags = set()
+    protected = []
     if 'perf' in tasks:
         effective['execution']['perf'], payloads['perf'] = performance(tasks['perf'], model)
-        inputs.extend(bench_inputs(payloads['perf']))
+        inspected = inspect_performance(payloads['perf'])
+        inputs.extend(inspected['inputs'])
+        public_flags = set(inspected['public_flags'])
     if 'accuracy' in tasks:
-        conf, payloads['accuracy'], pinned = accuracy(tasks['accuracy'], model, source.parent, before_perf='perf' in tasks)
+        conf, payloads['accuracy'], plan = accuracy(tasks['accuracy'], model, source.parent, before_perf='perf' in tasks)
         effective['execution']['accuracy'] = conf
-        inputs.extend([conf['dataset_map'], *pinned.values()])
+        inputs.append(conf['dataset_map'])
+        protected = [path for item in plan.values() for path in item['protected']]
     root = args.output.resolve()/str(uuid4())
     require_local_output(root)
-    check_output(root, inputs)
-    root.mkdir(parents=True, mode=0o700)
-    print(f'Run directory: {root}', flush=True)
+    check_output(root, inputs, protected=protected)
+    if 'accuracy' in payloads:
+        create_private_directory(root, parents=True)
+    else:
+        root.mkdir(parents=True, mode=0o700)
+    write_console(sys.stdout, f'Run directory: {root}\n')
     state = dict(run_id=root.name, overall_status='running', phases=dict.fromkeys(payloads, 'not_started'))
     def save():
         atomic_json(root/'summary.json', state)
@@ -206,14 +260,16 @@ def execute(args):
     try:
         if 'accuracy' in payloads:
             snapshot = root/'dataset-map.json'
-            atomic_json(snapshot, dict(version=1, root='/', datasets=pinned))
+            atomic_json(snapshot, dict(version=1, root='/', datasets={
+                item['key']: item['path'] for item in plan.values() if 'path' in item}))
+            atomic_json(root/'accuracy-input-plan.json', plan)
             payloads['accuracy']['dataset_map'] = str(snapshot)
-            effective['execution']['accuracy']['dataset_map'] = str(snapshot)
-        (root/'effective-config.yaml').write_text(yaml.safe_dump(redact(effective), sort_keys=False, allow_unicode=True))
+            effective['execution']['accuracy'] = archived_accuracy(effective['execution']['accuracy'], plan, snapshot)
+        (root/'effective-config.yaml').write_text(yaml.safe_dump(redact(effective, public_flags), sort_keys=False, allow_unicode=True))
         with TemporaryDirectory() as tmp:
             for name, data in payloads.items():
                 path = Path(tmp)/(name+'.json')
-                path.write_text(json.dumps(data))
+                path.write_text(json.dumps(data, allow_nan=name != 'accuracy'))
                 cmd = ['perf-suite' if name=='perf' else 'eval-suite','--config',str(path),
                        '--output',str(root.parent),'--group-id',root.name]
                 env = os.environ.copy()
@@ -223,10 +279,11 @@ def execute(args):
                     stage = effective['execution'][name]['stage']
                     if stage != 'single':
                         cmd += ['--stage',stage]
-                    key = env.get(model.get('api_key_env','OPENAI_API_KEY'))
+                    key = api_key(model)
                     if key:
                         env['OPENAI_API_KEY'] = key
                 else:
+                    cmd += ['--input-plan', str(root/'accuracy-input-plan.json')]
                     env['OPENAI_API_KEY'] = env.get('OPENAI_API_KEY') or 'unused'
                 state['phases'][name] = 'running'
                 save()
@@ -260,7 +317,12 @@ def main():
         return execute(args)
     except KeyboardInterrupt:
         return 130
-    except (ValueError, TypeError, KeyError, OSError, yaml.YAMLError) as exc:
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, 'problem_mark', None)
+        position = f' at line {mark.line + 1}, column {mark.column + 1}' if mark else ''
+        print(f'vllm-suite: invalid YAML ({type(exc).__name__}){position}', file=sys.stderr)
+        return 1
+    except (ValueError, TypeError, KeyError, OSError) as exc:
         print(f'vllm-suite: {exc}', file=sys.stderr)
         return 1
 

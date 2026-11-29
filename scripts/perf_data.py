@@ -12,23 +12,31 @@ def token_count(tokenizer, messages, template_kwargs=None):
     return len(tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=True, **(template_kwargs or {})))
 
 
+def json_array_records(path, *, use_float=True):
+    import ijson
+    with path.open('rb') as source:
+        # Reject objects instead of silently accepting an empty iterator.
+        char = source.read(1)
+        while char and char.isspace():
+            char = source.read(1)
+        if char != b'[':
+            raise ValueError('Dataset must be a JSON array or JSONL')
+        source.seek(0)
+        try:
+            yield from ijson.items(source, 'item', use_float=use_float)
+        except ijson.common.JSONError as exc:
+            raise ValueError(f'Invalid dataset JSON: {path}') from exc
+
+
 def records(path):
     path = Path(path)
+    if path.suffix != '.jsonl':
+        yield from json_array_records(path)
+        return
     with path.open('rb') as source:
-        if path.suffix == '.jsonl':
-            for line in source:
-                if line.strip(): yield json.loads(line)
-        else:
-            import ijson
-            # Reject objects instead of silently accepting an empty iterator.
-            char = source.read(1)
-            while char and char.isspace(): char = source.read(1)
-            if char != b'[': raise ValueError('Dataset must be a JSON array or JSONL')
-            source.seek(0)
-            try:
-                yield from ijson.items(source, 'item', use_float=True)
-            except ijson.common.JSONError as exc:
-                raise ValueError(f'Invalid dataset JSON: {path}') from exc
+        for line in source:
+            if line.strip():
+                yield json.loads(line)
 
 
 def messages_for(row, source):

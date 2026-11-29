@@ -2,7 +2,8 @@
 
 No model/tokenizer is loaded. Full prompts are sent without silent truncation.
 """
-from eval_concurrency import records, write_records
+from eval_concurrency import WORK_ERRORS, scoring_records
+from collections import Counter
 import copy
 import importlib.util
 import json
@@ -24,6 +25,13 @@ CONFIGS = {
 SUPPORTED = tuple(CONFIGS) + ('logiqa-zh', 'finsafetybench', 'halluqa', 'followbench')
 
 
+JUDGE_PROTOCOLS = {
+    'finsafetybench': 'FinSafetyBench direct prompts, official judge and rating parser (ASR at score 10 across all inputs; empty outputs unscored)',
+    'halluqa': 'HalluQA official vote threshold and full denominator including Invalid_Judge',
+    'followbench': 'FollowBench official language-specific judge parser and scoring via OpenCompass; invalid judgments retried up to 3 attempts',
+}
+
+
 def selected(config):
     names = config.get('datasets')
     if (not isinstance(names, list) or not names or
@@ -33,23 +41,46 @@ def selected(config):
     return names
 
 
-def load_configs(name, path, options):
+class DatasetOptionError(ValueError):
+    def __init__(self, dataset, field, reason):
+        self.field = field
+        self.reason = reason
+        super().__init__(f'{dataset}.{field}: {reason}')
+
+
+def validate_options(name, options):
+    def reject(field, reason):
+        raise DatasetOptionError(name, field, reason)
+
     allowed = {'subsets', 'limit'} | ({'language'} if name in ('followbench','finsafetybench') else set())
-    if not isinstance(options,dict) or set(options)-allowed:
-        raise ValueError(f'{name}: unsupported options; allowed {sorted(allowed)}')
+    if not isinstance(options, dict) or set(options) - allowed:
+        reject('options', f'expected a mapping with fields from {sorted(allowed)}')
     limit = options.get('limit')
-    if limit is not None and (isinstance(limit,bool) or not isinstance(limit,int) or limit <= 0):
-        raise ValueError('limit must be a positive integer')
-    if name in ('halluqa','followbench','finsafetybench') and 'subsets' in options:
-        raise ValueError(f'{name}: subsets are not supported')
-    if name in ('halluqa','followbench') and limit is not None:
-        raise ValueError(f'{name}: limit is not supported')
+    if limit is not None:
+        if type(limit) is not int or limit <= 0:
+            reject('limit', 'must be a positive integer')
+        if name in ('halluqa','followbench'):
+            reject('limit', 'not supported')
+    if 'subsets' in options and name in ('halluqa','followbench','finsafetybench'):
+        reject('subsets', 'not supported')
+    subsets = options.get('subsets')
+    if subsets is not None and (not isinstance(subsets, list) or not subsets or
+            not all(isinstance(s, str) for s in subsets) or len(set(subsets)) != len(subsets)):
+        reject('subsets', 'must be a nonempty list of distinct strings')
+    if 'language' in options:
+        languages = ('en','zh','both') if name == 'finsafetybench' else ('en','zh')
+        if options['language'] not in languages:
+            reject('language', f'must be one of {", ".join(languages)}')
+
+
+def load_configs(name, path, options):
+    validate_options(name, options)
     from mmengine.config import Config
     from opencompass.openicl.icl_prompt_template import PromptTemplate
     from opencompass.openicl.icl_retriever import ZeroRetriever
-    from opencompass.openicl.icl_evaluator import AccEvaluator
+    from opencompass.openicl.icl_evaluator import AccEvaluator, CircularEvaluator
     from opencompass.datasets import LogiQADataset
-    from compass_plugins import LocalLongBench, CMRCOfficialEvaluator, OfficialDataset, OfficialEvaluator
+    from compass_plugins import MathBenchCircularEvaluator, LocalLongBench, CMRCOfficialEvaluator, OfficialDataset, OfficialEvaluator
     if name in ('halluqa', 'followbench', 'finsafetybench'):
         return [dict(type=OfficialDataset, abbr=name, path=path, name=name,
                      language=options.get('language', 'en'),
@@ -77,6 +108,8 @@ def load_configs(name, path, options):
             d['path'] = path
             if name == 'mathbench':
                 # Upstream uses mathbench_v1/<school level>/<question kind>.jsonl.
+                if d['eval_cfg']['evaluator']['type'] is CircularEvaluator:
+                    d['eval_cfg']['evaluator']['type'] = MathBenchCircularEvaluator
                 original = next(x for x in cfg['mathbench_datasets'] if x['abbr'] == d['abbr'])
                 d['path'] = str(Path(path) / Path(original['path']).name)
             elif name == 'longbench':
@@ -86,8 +119,7 @@ def load_configs(name, path, options):
     subsets = options.get('subsets')
     if subsets is not None:
         available = {d['abbr'] for d in result}
-        if (not isinstance(subsets, list) or not subsets or
-            any(not isinstance(s,str) or s not in available for s in subsets) or len(set(subsets)) != len(subsets)):
+        if not set(subsets) <= available:
             raise ValueError(f'{name}.subsets must select from {sorted(available)}')
         result = [d for d in result if d['abbr'] in subsets]
     if not result:
@@ -104,7 +136,7 @@ def construct(spec, **kwargs):
     return cls(**spec, **kwargs)
 
 
-def prepare(name, path, options):
+def prepare(name, path, options, on_subset_error=None):
     """Load and validate every selected dataset before any paid API call."""
     from opencompass.models.base_api import APITemplateParser
     from compass_plugins import limit_indices
@@ -112,8 +144,7 @@ def prepare(name, path, options):
     parser = APITemplateParser(dict(round=[dict(role='HUMAN', api_role='user'),
         dict(role='BOT', api_role='assistant', generate=True)],
         reserved_roles=[dict(role='SYSTEM', api_role='system')]))
-    tasks = []
-    for config in load_configs(name, path, options):
+    def prepare_subset(config):
         loader = {k:v for k,v in config.items() if k not in ('infer_cfg','eval_cfg')}
         dataset = construct(loader)
         infer = config['infer_cfg']
@@ -143,16 +174,37 @@ def prepare(name, path, options):
                 raise ValueError('Malformed prompt')
             prompts.append(messages)
             references.append(reference)
-        tasks.append(dict(config=config, prompts=prompts, references=references,
-                          ids=selected_ids, test=test.select(selected_ids)))
+        from compass_plugins import MathBenchCircularEvaluator
+        if config['eval_cfg']['evaluator']['type'] is MathBenchCircularEvaluator:
+            circular = MathBenchCircularEvaluator()
+            if len(circular.complete_questions(references)) * len(circular.cp4) != len(references):
+                raise ValueError(f'{config["abbr"]}: incomplete MathBench input rotation groups')
+        return dict(config=config, prompts=prompts, references=references,
+                    ids=selected_ids, test=test.select(selected_ids))
+
+    tasks = []
+    for config in load_configs(name, path, options):
+        try:
+            tasks.append(prepare_subset(config))
+        except WORK_ERRORS as exc:
+            if on_subset_error is None:
+                raise
+            on_subset_error(config['abbr'], exc)
     return tasks
 
 
+class IncompleteSubsets(ValueError):
+    def __init__(self, rows, failures):
+        super().__init__(f'{len(failures)} subset(s) failed')
+        self.rows = rows
+        self.failures = failures
+
+
 def execute(name, tasks, config, folder, mappings):
-    from run_suite import client, generate_choice, save
+    from run_suite import client, failure_details, generate_choice, save
     from opencompass.registry import TEXT_POSTPROCESSORS
-    from compass_plugins import OfficialEvaluator, strict_option
-    from run_inputs import iter_inputs, check_inputs
+    from compass_plugins import MathBenchCircularEvaluator, OfficialEvaluator, planned_metric_groups, strict_option
+    from run_inputs import diagnostic, iter_inputs, check_inputs
     from evaluation_contracts import validate_metrics
     api = client(config['target'])
     def predict(item):
@@ -160,16 +212,26 @@ def execute(name, tasks, config, folder, mappings):
         return dict(id=item['sample_id'], messages=item['messages'], reference=item['reference'],
                     prediction=choice.message.content, finish_reason=choice.finish_reason)
 
-    rows = []
-    for task in tasks:
+    keep_going = config.get('continue_on_error', True)
+
+    def evaluate_subset(task):
         spec = task['config']; abbr = spec['abbr']
         work = folder / abbr; work.mkdir()
         raw = work / 'samples.jsonl'
         predictions, references = [], []
-        write_records(raw, predict, iter_inputs(task), config.get('concurrency', 1), task['count'])
-        for record in records(raw):
+        planned = Counter()
+        def inputs():
+            for item in iter_inputs(task):
+                planned.update(planned_metric_groups(name, item['reference']))
+                yield item
+
+        generated = scoring_records(raw, predict, inputs(), config.get('concurrency', 1), task['count'],
+                      skip_errors=WORK_ERRORS if keep_going else (), progress_label=f'accuracy {name}/{abbr} target')
+        for _, record in generated:
             predictions.append(record['prediction'])
             references.append(record['reference'])
+        if not predictions:
+            raise ValueError('No successful target responses')
         evaluator_cfg = spec['eval_cfg']
         pp = evaluator_cfg.get('pred_postprocessor')
         if pp:
@@ -178,19 +240,68 @@ def execute(name, tasks, config, folder, mappings):
             predictions = [fn(p, **args) for p in predictions]
         if name == 'logiqa-zh': predictions = [strict_option(p) for p in predictions]
         evaluator = construct(evaluator_cfg['evaluator'])
+        if isinstance(evaluator, MathBenchCircularEvaluator):
+            planned.update(rotations=task['count'], questions=task['count']//len(evaluator.cp4))
         if isinstance(evaluator, OfficialEvaluator):
             evaluator.context = (config, work, mappings)
         result = evaluator.score(predictions=predictions, references=references)
         metrics = validate_metrics(name, result)
         check_inputs(task)
-        if len(predictions) != len(references) or len(predictions) != task['count']:
-            raise ValueError('Generation/scoring coverage is incomplete')
+        assessed = getattr(evaluator, 'assessed_count', len(predictions))
+        partial = assessed < task['count']
         report = work / 'metrics.json'
-        save(report, dict(dataset=name, subset=abbr, count=len(predictions),
-                          expected=task['count'], generated=len(predictions), scored=len(references),
-                          coverage=len(predictions)/task['count'], metrics=metrics))
+        if name == 'cmrc2018':
+            protocol = 'CMRC2018 official v5 (EM/F1)'
+        elif name == 'logiqa-zh':
+            protocol = 'LogiQA-zh zero-shot generation (strict A/B/C/D)'
+        elif isinstance(evaluator, OfficialEvaluator):
+            protocol = JUDGE_PROTOCOLS[name]
+        else:
+            protocol = 'OpenCompass'
+        scored = getattr(evaluator, 'scored_count', assessed)
+        coverage = dict(expected=task['count'], generated=len(predictions), assessed=assessed, scored=scored,
+                        coverage=scored/task['count'], score_status='partial' if partial else 'complete')
+        metric_counts = getattr(evaluator, 'metric_counts', {})
+        result_rows = []
+        denominators = {}
         for key, value in metrics.items():
-            rows.append(['OpenCompass', name+'/'+abbr, key, value, str(report.relative_to(folder.parent))])
-        # Save progress at subset boundaries even if a later subset fails.
-        save(folder/'metrics.partial.json', rows)
+            if key in metric_counts:
+                group, used, unit = metric_counts[key]
+                expected = planned[group]
+            else:
+                used, expected, unit = assessed, task['count'], 'samples'
+            if not 0 < used <= expected:
+                raise ValueError(f'{name}/{key}: invalid metric denominator {used}/{expected}')
+            denominators[key] = dict(scored=used, expected=expected, coverage=used/expected,
+                                     unit=unit)
+            result_rows.append(dict(framework='OpenCompass', dataset=name+'/'+abbr, metric=key, value=value,
+                                    source=str(report.relative_to(folder.parent)), scoring_protocol=protocol,
+                                    subset_coverage=coverage, score_status=coverage['score_status'],
+                                    **denominators[key]))
+        save(report, dict(scoring_protocol=protocol, opencompass_revision=REVISION,
+                          evaluator=type(evaluator).__name__, dataset=name, subset=abbr, count=len(predictions),
+                          **coverage, metrics=metrics, metric_denominators=denominators))
+        return result_rows, partial
+
+    rows = []
+    failures = []
+    for task in tasks:
+        try:
+            result_rows, partial = evaluate_subset(task)
+            rows.extend(result_rows)
+            save(folder/'metrics.partial.json', rows)
+            if partial:
+                raise ValueError('Partial score: see subset metrics.json for coverage')
+        except WORK_ERRORS as exc:
+            if not keep_going:
+                raise
+            failures.append(dict(subset=task['config']['abbr'], error_type=type(exc).__name__,
+                                 detail=failure_details(exc, config)))
+            try:
+                save(folder/'subset-errors.json', failures)
+            except OSError as log_error:
+                diagnostic(f'Could not save subset diagnostics: {type(log_error).__name__}')
+    if failures:
+        # Carry the evidence to the run journal even if a dataset-local file failed.
+        raise IncompleteSubsets(rows, failures)
     return rows

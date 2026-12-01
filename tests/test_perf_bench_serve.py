@@ -28,6 +28,7 @@ def register(parser):
     parser.add_argument('--backend', default='openai')
     parser.add_argument('--max-concurrency', type=int)
     parser.add_argument('--dataset-name')
+    parser.add_argument('--ignore-eos', action='store_true')
     parser.add_argument('--skip-tokenizer-init', action='store_true')
     parser.add_argument('--random-range-ratio', type=float, default=0)
     parser.add_argument('--random-input-len', type=int, default=1024)
@@ -385,6 +386,46 @@ class NativeBenchmarkTests(unittest.TestCase):
                 else:
                     with self.assertRaisesRegex(ValueError, 'URL must end'):
                         validate_request_mode(args, staged=False)
+
+    def test_random_rerank_batch_shape(self):
+        from perf_bench_serve import validate_request_mode
+        parser = argparse.ArgumentParser()
+        register(parser)
+        args = parser.parse_args(['--model', 'mock', '--base-url', 'http://localhost', '--dataset-name',
+                                  'random', '--backend', 'vllm-rerank', '--endpoint', '/v1/rerank'])
+        for count, size, valid in [(4, 2, True), (5, 3, True), (2, 4, True), (3, 2, False),
+                                   (1, 4, False), (2, 1, False)]:
+            args.num_prompts, args.random_batch_size = count, size
+            with self.subTest(count=count, size=size):
+                if valid:
+                    self.assertEqual(validate_request_mode(args, staged=False), 'vllm-rerank')
+                else:
+                    with self.assertRaisesRegex(ValueError, 'at least one document'):
+                        validate_request_mode(args, staged=False)
+
+    def test_trace_backend_and_archived_eos(self):
+        from perf_bench_serve import prepare_argv_config, run_native
+        serve = SimpleNamespace(add_cli_args=register)
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, {
+                'vllm.benchmarks': SimpleNamespace(serve=serve)}), patch('perf_bench_serve.version', return_value='0.34.0'):
+            root = Path(tmp)
+            for dataset, backend, endpoint, eos in (
+                    ('random', 'openai-chat', '/v1/chat/completions', True),
+                    ('random', 'openai', '/v1/embeddings', False),
+                    ('timed_trace', 'openai', '/v1/completions', True),
+                    ('timed_trace', 'openai-chat', '/v1/chat/completions', None)):
+                opts = dict(model='m', dataset_name=dataset, backend=backend, endpoint=endpoint)
+                argv = [f'--{key.replace("_", "-")}={value}' for key, value in opts.items()]
+                for raw in ({'vllm_bench_serve': opts}, prepare_argv_config({'bench': argv})):
+                    with self.subTest(dataset=dataset, backend=backend, argv='_namespace' in raw['vllm_bench_serve']):
+                        if eos is None:
+                            with self.assertRaisesRegex(ValueError, 'timed_trace requires'):
+                                run_native(raw, root, 'all', True, {})
+                        else:
+                            self.assertEqual(run_native(raw, root, 'all', True, {}), 'validated')
+                            saved = json.loads((root/'setup.json').read_text())['options']
+                            self.assertIs(saved['ignore_eos'], eos)
+                            self.assertIs(saved['self_timed'], dataset == 'timed_trace')
 
     def test_single_can_skip_tokenizer_for_native_custom_sampler(self):
         from perf_bench_serve import validate_request_mode

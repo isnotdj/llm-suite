@@ -30,8 +30,9 @@ async def pooling(request: Request):
 @app.post('/v1/rerank')
 async def rerank(request: Request):
     body = await request.json()
-    assert len(body['documents']) == 4 and isinstance(body['query'], str)
-    return {'results': [{'index': i, 'relevance_score': 0.5} for i in range(4)],
+    expected = 1 if request.headers.get('X-Test-Route') == 'batched-random' else 4
+    assert len(body['documents']) == expected and isinstance(body['query'], str)
+    return {'results': [{'index': i, 'relevance_score': 0.5} for i in range(expected)],
             'usage': {'prompt_tokens': 32}}
 
 @app.post('/tokenize')
@@ -46,6 +47,8 @@ async def completion(request: Request):
     body = await request.json()
     mode = body.get('mock_mode', 'normal')
     stats['requests'] += 1
+    if body.get('ignore_eos') is True:
+        stats['ignore_eos'] = stats.get('ignore_eos', 0) + 1
     if request.headers.get('X-Test-Route') == 'single':
         stats['routed'] += 1
     if mode in ('429', '503'):

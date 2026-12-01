@@ -285,11 +285,21 @@ def validate_request_mode(args, *, staged):
         raise ValueError('Staged benchmarks require generation requests; use single-run mode for embeddings')
     if pooling and args.goodput:
         raise ValueError('--goodput requires generation requests')
+    if backend in ('openai', 'vllm') and path.endswith('/chat/completions'):
+        raise ValueError(f'{backend} sends prompt to /completions; use openai-chat for /chat/completions')
+    suffixes = (POOLING_PATHS[backend],) if pooling else GENERATION_PATHS[backend]
+    if not path.endswith(suffixes):
+        raise ValueError(f'{backend} benchmark URL must end with {" or ".join(suffixes)}')
     if getattr(args, 'skip_tokenizer_init', False):
         if staged:
             raise ValueError('--skip-tokenizer-init is incompatible with staged TTFT and TPOT measurement')
         if args.dataset_name not in ('custom', 'custom_image', 'custom_audio'):
             raise ValueError(f'--skip-tokenizer-init is incompatible with the {args.dataset_name} sampler')
+    if (args.dataset_name in ('random', 'random-mm', 'random-rerank', 'prefix_repetition')
+            and getattr(args, 'dataset_path', None) is not None):
+        raise ValueError(f'--dataset-path is incompatible with {args.dataset_name}')
+    if args.dataset_name == 'timed_trace' and backend not in ('openai', 'vllm'):
+        raise ValueError('timed_trace requires an openai or vllm completions backend')
     if getattr(args, 'self_timed', None) is not None and args.dataset_name != 'timed_trace':
         raise ValueError('--self-timed/--no-self-timed requires timed_trace')
     if args.request_id_prefix and (not args.request_id_prefix.isascii() or
@@ -319,9 +329,12 @@ def validate_request_mode(args, *, staged):
             raise ValueError('Random input and prefix lengths must be nonnegative and output length must be positive')
     if args.random_batch_size < 1:
         raise ValueError('--random-batch-size must be a positive integer')
-    if args.random_batch_size > 1 and not (pooling and (
-            args.dataset_name == 'random-rerank' or args.dataset_name == 'random' and backend != 'vllm-rerank')):
+    if args.random_batch_size > 1 and not (pooling and args.dataset_name in ('random', 'random-rerank')):
         raise ValueError('--random-batch-size above 1 requires a batched pooling workload')
+    if args.dataset_name == 'random' and backend == 'vllm-rerank':
+        # The first prompt in each native random batch is the query, the rest are documents.
+        if args.random_batch_size == 1 or num_prompts % args.random_batch_size == 1:
+            raise ValueError('random rerank requires a query and at least one document in every batch')
     if args.dataset_name == 'random-mm' and backend != 'openai-chat':
         raise ValueError('random-mm requires the openai-chat backend')
     if args.dataset_name == 'random-mm':
@@ -343,11 +356,6 @@ def validate_request_mode(args, *, staged):
                           for value in (args.hf_name, args.dataset_path))
     if audio_input != (backend == 'openai-audio'):
         raise ValueError('Audio requests require the openai-audio backend and an ASR dataset')
-    if backend in ('openai', 'vllm') and path.endswith('/chat/completions'):
-        raise ValueError(f'{backend} sends prompt to /completions; use openai-chat for /chat/completions')
-    suffixes = (POOLING_PATHS[backend],) if pooling else GENERATION_PATHS[backend]
-    if not path.endswith(suffixes):
-        raise ValueError(f'{backend} benchmark URL must end with {" or ".join(suffixes)}')
     return backend
 
 
@@ -499,6 +507,13 @@ def run_native(raw, root, stage, validate_only, summary, *, measured_count=None,
         restrict_run_readers(root, [dataset_path,source])
         args.dataset_path = str(source)
     options = portable(vars(args))
+    # serve.main_async resolves these dataset defaults after parsing. Record them
+    # before signing the setup, and let vLLM apply them to its own namespace.
+    if args.dataset_name == 'timed_trace' or (args.dataset_name in ('random', 'random-mm')
+            and backend in ('openai', 'vllm', 'openai-chat', 'openai-responses')):
+        options['ignore_eos'] = True
+    if options.get('self_timed') is None:
+        options['self_timed'] = args.dataset_name == 'timed_trace'
     if options.get('header'):
         options['header'] = list(headers)
     setup = dict(mode='vllm_bench_serve', vllm_version=installed, api_key_env='OPENAI_API_KEY',

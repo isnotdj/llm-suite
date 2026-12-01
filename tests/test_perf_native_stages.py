@@ -122,7 +122,8 @@ class NativeStages(unittest.TestCase):
         self.assertEqual((setup['options']['random_input_len'], setup['options']['random_output_len']), (48, 8))
 
     def test_late_profile_tokenizer_and_timeline_preflight(self):
-        for options, flag in ((dict(skip_tokenizer_init=True), 'skip-tokenizer-init'),
+        for options, flag in ((dict(dataset_path='/data/unused.json'), 'dataset-path'),
+                              (dict(skip_tokenizer_init=True), 'skip-tokenizer-init'),
                               (dict(plot_timeline=True, timeline_itl_thresholds='25'), 'timeline-itl-thresholds'),
                               (dict(plot_timeline=True, timeline_itl_thresholds='25,x'), 'timeline-itl-thresholds')):
             self.cfg['profiles'] = [dict(name='first'), dict(name='later', vllm_bench_serve=options)]

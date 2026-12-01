@@ -77,13 +77,15 @@ def main():
             measured = [point['expected'] for point in state['runs']]
             assert measured == [1, 2, 4, 3, 3, 3, 7], measured
             for point in state['runs']:
+                setup = json.loads((run/point['result']).with_name('setup.json').read_text())
+                assert setup['options']['ignore_eos'] is True
                 result = json.loads((run/point['result']).read_text())
                 assert result['completed'] == point['expected']
                 assert len(result['generated_texts']) == point['expected']
                 assert 'Serving Benchmark Result' in (run/point['report']).read_text()
             with urllib.request.urlopen(base+'/health') as response:
                 stats = json.load(response)
-            assert stats['requests'] == sum(measured), stats
+            assert stats['ignore_eos'] == stats['requests'] == sum(measured), stats
             # In 0.34 warmups also receive pbar, including when tqdm is disabled.
             single = dict(config['vllm_bench_serve'], random_input_len=64, num_prompts=3,
                           num_warmups=2, disable_tqdm=True, ready_check_timeout_sec=0,
@@ -112,6 +114,13 @@ def main():
                             '--output', str(root/'rerank')], env=env, check=True, timeout=180)
             ranked = json.loads(next((root/'rerank').glob('*/summary.json')).read_text())
             assert ranked['requests'] == dict(selected=1, dispatched=1, successful=1), ranked
+            batched = dict(rerank, dataset_name='random', random_batch_size=2, ready_check_timeout_sec=0,
+                           header=['X-Test-Route=batched-random'])
+            write(cfg, dict(vllm_bench_serve=batched))
+            subprocess.run([sys.executable, str(REPO/'scripts/run_perf.py'), '--config', str(cfg),
+                            '--output', str(root/'batched-rerank')], env=env, check=True, timeout=180)
+            ranked = json.loads(next((root/'batched-rerank').glob('*/summary.json')).read_text())
+            assert ranked['requests'] == dict(selected=2, dispatched=2, successful=2), ranked
             pooling = dict(rerank, backend='vllm-pooling', endpoint='/pooling', dataset_name='random',
                            random_batch_size=2, ready_check_timeout_sec=0)
             write(cfg, dict(vllm_bench_serve=pooling))

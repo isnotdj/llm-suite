@@ -123,23 +123,26 @@ class IncompleteSubsets(ValueError):
         self.failures = failures
 
 
-def metric_row(name, row):
+def metric_row(name, row, *, archived_summary=False):
     """Validate one publishable score and normalize historical positional rows."""
     if isinstance(row, list) and len(row) in (5, 6):
         row = dict(zip(METRIC_FIELDS, row))
     if not isinstance(row, dict):
         raise ValueError('expected a metric object or a 5- or 6-column row')
     for key in ('dataset', 'metric', 'source', 'framework', 'scoring_protocol'):
-        if key in ('framework', 'scoring_protocol') and key not in row:
+        if key not in row and (key in ('framework', 'scoring_protocol') or (archived_summary and key == 'source')):
             continue
         if not isinstance(row.get(key), str) or not row[key].strip():
             raise ValueError(f'missing or invalid {key}')
+    if row.get('run_dataset', name) != name:
+        raise ValueError('inconsistent metric dataset owner')
     if type(row.get('value')) not in (int, float):
         raise ValueError('expected a numeric score')
     checked_score(name, row['metric'], row['value'])
     if {'scored', 'expected', 'coverage', 'unit'} & row.keys():
         counts = metric_coverage(row.get('scored'), row.get('expected'), row.get('unit', 'samples'))
-        check_ratio(row.get('coverage'), counts['coverage'])
+        if not archived_summary or 'coverage' in row:
+            check_ratio(row.get('coverage'), counts['coverage'])
     if 'score_status' in row and row['score_status'] not in ('complete', 'partial'):
         raise ValueError('invalid score_status')
     if 'subset_coverage' in row:

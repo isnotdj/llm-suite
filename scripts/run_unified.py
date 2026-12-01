@@ -292,7 +292,7 @@ def archive_accuracy(child_path, state):
     errors = []
     try:
         child = json.loads(child_path.read_bytes())
-        results = compact_accuracy_results(selected, child, errors=errors)
+        results = compact_accuracy_results(selected, child, errors=errors, partial_root=child_path.parent)
     except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
         results = {name: dict(status='unavailable', scores=[]) for name in selected}
         errors.append(f'{type(exc).__name__}: {exc}')

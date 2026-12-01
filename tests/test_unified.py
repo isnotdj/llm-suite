@@ -161,6 +161,54 @@ signal.pause()
                     dict(subset='A', metric='accuracy', value=0)]))
                 self.assertEqual(results['mathbench']['status'], 'not_run' if unfinished else 'complete')
 
+    def test_active_accuracy_snapshot_is_authoritative_and_scores_use_the_same_contract(self):
+        from evaluation_contracts import metric_row
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            child = root/'summary.json'
+            active = root/'ceval'
+            active.mkdir()
+            partial = active/'metrics.partial.json'
+            other = root/'financeiq'
+            other.mkdir()
+            saved = dict(dataset='ceval/A', metric='accuracy', value=75, source='A/metrics.json',
+                         score_status='partial', scored=1, expected=2, unit='samples', coverage=.5,
+                         subset_coverage=dict(assessed=1, expected=2, score_status='partial'))
+            stale = dict(saved, value=25)
+            healthy = dict(dataset='financeiq/B', metric='accuracy', value=0, source='B/metrics.json')
+            (other/'metrics.partial.json').write_text(json.dumps([dict(healthy, value=99)]))
+            def archive(status, rows):
+                child.write_text(json.dumps(dict(overall_status=status, active_dataset='ceval',
+                    status=dict(ceval=status, financeiq='complete'), metrics=[healthy, *rows])))
+                phase = 'complete' if status == 'complete' else 'failed'
+                state = dict(overall_status=phase, phases=dict(accuracy=phase),
+                             accuracy_results=dict(ceval={}, financeiq={}))
+                suite.archive_accuracy(child, state)
+                self.assertEqual(state['accuracy_results']['financeiq']['scores'][0]['value'], 0)
+                return state
+            for text, expected in ((None, [25]), ('{', [25]), ('[]', []),
+                                   (json.dumps([saved]), [75])):
+                with self.subTest(snapshot=text):
+                    if text is not None:
+                        partial.write_text(text)
+                    result = archive('running', [stale])['accuracy_results']['ceval']
+                    self.assertEqual([row['value'] for row in result['scores']], expected)
+            self.assertEqual(archive('complete', [stale])['accuracy_results']['ceval']['scores'][0]['value'], 25)
+            for bad in (dict(saved, score_status='complete'), dict(saved, coverage=1),
+                        dict(saved, subset_coverage=dict(saved['subset_coverage'], scored=3)),
+                        ['OpenCompass', 'ceval/C', 'accuracy', 75]):
+                with self.subTest(row=bad):
+                    with self.assertRaises(ValueError):
+                        metric_row('ceval', bad)
+                    partial.write_text(json.dumps([saved, bad]))
+                    for status in ('running', 'complete'):
+                        state = archive(status, [saved, bad])
+                        result = state['accuracy_results']['ceval']
+                        self.assertEqual(result['status'], 'unavailable')
+                        self.assertEqual([s['score_status'] for s in result['scores']], ['partial'])
+                        self.assertIn('row 2' if status == 'running' else 'row 3', state['accuracy_archive_error'])
+                        self.assertEqual(state['overall_status'], 'failed')
+
     def test_stop_during_worker_launch_reaps_the_returned_process(self):
         interrupts = suite.RunInterrupts()
         worker = Mock()

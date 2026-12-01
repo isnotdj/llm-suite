@@ -7,7 +7,7 @@ import sys
 from uuid import uuid4
 from datetime import datetime, timezone
 
-from evaluation_contracts import IncompleteSubsets, METRIC_FIELDS, checked_score, metric_coverage, metric_row
+from evaluation_contracts import IncompleteSubsets, metric_row
 from run_inputs import diagnostic
 
 
@@ -62,30 +62,47 @@ class JournalWriteError(OSError):
     """A shared run checkpoint could not be committed."""
 
 
+def read_partial_snapshot(root, name):
+    path = root/name/'metrics.partial.json'
+    try:
+        rows = json.loads(path.read_text())
+        if not isinstance(rows, list):
+            raise ValueError('expected a list of metric rows')
+    except FileNotFoundError:
+        return None, []
+    except (OSError, ValueError, RecursionError) as err:
+        # Do not put arbitrary file contents or private paths in diagnostics.
+        warning = f'Could not restore {path.name}: {type(err).__name__}'
+        if isinstance(err, json.JSONDecodeError):
+            warning += f' at line {err.lineno}, column {err.colno}'
+        return None, [(err, warning)]
+
+    recovered = []
+    issues = []
+    for index, row in enumerate(rows, start=1):
+        try:
+            recovered.append(metric_row(name, row))
+        except (ValueError, RecursionError) as err:
+            issues.append((err, f'{path.name} row {index}: {err}'))
+    return recovered, issues
+
+
 def compact_score(name, row):
-    dataset = row['dataset']
-    if not isinstance(dataset, str) or not dataset:
-        raise ValueError('Invalid accuracy dataset name')
-    if not isinstance(row['metric'], str) or not row['metric'].strip() or type(row['value']) not in (int, float):
-        raise ValueError('Invalid accuracy metric name or value')
-    checked_score(name, row['metric'], row['value'])
-    score = dict(subset=dataset.removeprefix(name + '/'), metric=row['metric'], value=row['value'])
+    score = dict(subset=row['dataset'].removeprefix(name + '/'), metric=row['metric'], value=row['value'])
     if 'score_status' in row:
-        if row['score_status'] not in ('partial', 'complete'):
-            raise ValueError('Invalid score_status')
         score['score_status'] = row['score_status']
-    if 'scored' in row or 'expected' in row:
-        counts = metric_coverage(row['scored'], row['expected'], row.get('unit', 'samples'))
-        score.update({key: counts[key] for key in ('scored', 'expected', 'unit')})
+    if 'scored' in row:
+        score.update(scored=row['scored'], expected=row['expected'], unit=row.get('unit', 'samples'))
     return score
 
 
-def compact_accuracy_results(selected, journal, *, errors=None):
+def compact_accuracy_results(selected, journal, *, errors=None, partial_root=None):
     """Live checkpoints are strict. During recovery retain each independently valid score."""
     states, rows = journal['status'], journal['metrics']
     if not isinstance(states, dict) or not isinstance(rows, list):
         raise ValueError('Invalid accuracy status or metrics')
     results = {}
+    restored = set()
     for name in selected:
         status = states.get(name)
         if not isinstance(status, str) or not status:
@@ -94,21 +111,35 @@ def compact_accuracy_results(selected, journal, *, errors=None):
             errors.append(f'{name}: invalid accuracy dataset status')
             status = 'unavailable'
         results[name] = dict(status=status, scores=[])
+        if (partial_root is not None and status == 'running' and journal.get('active_dataset', name) == name
+                and journal.get('overall_status') not in ('complete', 'failed', 'interrupted', 'validated')):
+            partial, issues = read_partial_snapshot(partial_root, name)
+            if issues:
+                errors.extend(f'{name}: {detail}' for _, detail in issues)
+                results[name]['status'] = 'unavailable'
+            # Each partial file is a cumulative snapshot. A missing/unreadable file
+            # leaves the journal rows in force; an explicit empty snapshot supersedes them.
+            if partial is not None:
+                restored.add(name)
+                results[name]['scores'] = [compact_score(name, row) for row in partial]
     for index, row in enumerate(rows, 1):
         owner = None
         try:
-            if isinstance(row, list):
-                row = dict(zip(METRIC_FIELDS, row))
-            if not isinstance(row, dict):
+            if isinstance(row, list) and len(row) >= 2:
+                dataset, name = row[1], None
+            elif isinstance(row, dict):
+                dataset, name = row.get('dataset'), row.get('run_dataset')
+            else:
                 raise ValueError('Invalid accuracy metric row')
-            name = row.get('run_dataset')
-            if name is None and isinstance(row.get('dataset'), str):
-                name = row['dataset'].partition('/')[0]
+            if name is None and isinstance(dataset, str):
+                name = dataset.partition('/')[0]
             if not isinstance(name, str) or name not in results:
                 raise ValueError('Unknown accuracy dataset')
             owner = name
-            results[name]['scores'].append(compact_score(name, row))
-        except (KeyError, TypeError, ValueError) as exc:
+            if name not in restored:
+                normalized = metric_row(name, row, archived_summary=errors is not None)
+                results[name]['scores'].append(compact_score(name, normalized))
+        except (KeyError, TypeError, ValueError, RecursionError) as exc:
             if errors is None:
                 raise
             if owner is not None:
@@ -176,29 +207,12 @@ class RunJournal:
         self.flush()
 
     def read_partial_metrics(self, name):
-        path = self.root/name/'metrics.partial.json'
-        try:
-            rows = json.loads(path.read_text())
-            if not isinstance(rows, list):
-                raise ValueError('expected a list of metric rows')
-        except FileNotFoundError:
-            return None
-        except (OSError, ValueError, RecursionError) as err:
-            # Do not put arbitrary file contents or private paths in diagnostics.
-            warning = f'Could not restore {path.name}: {type(err).__name__}'
-            if isinstance(err, json.JSONDecodeError):
-                warning += f' at line {err.lineno}, column {err.colno}'
-            self.error(err, warning, flush=False)
-            diagnostic(warning)
-            return None
-
-        recovered = []
-        for index, row in enumerate(rows, start=1):
-            try:
-                recovered.append(metric_row(name, row))
-            except (ValueError, RecursionError) as err:
-                self.error(err, f'{path.name} row {index}: {err}', flush=False)
-        return recovered
+        rows, issues = read_partial_snapshot(self.root, name)
+        for exc, detail in issues:
+            self.error(exc, detail, flush=False)
+            if rows is None:
+                diagnostic(detail)
+        return rows
 
     def merge_metrics(self, name, rows):
         replacement = [dict(metric_row(name, row), run_dataset=name) for row in rows]

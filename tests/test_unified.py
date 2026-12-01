@@ -437,11 +437,13 @@ with patch.object(tempfile.TemporaryDirectory, 'cleanup', cleanup), patch.object
             def invoke(cmd, env):
                 with patch.object(sys, 'argv', cmd):
                     return worker.main()
+            score = dict(dataset='financeiq/A', metric='accuracy', value=0, source='financeiq/A/metrics.json',
+                         scored=2, expected=2, coverage=1, unit='samples', score_status='complete')
             for grouped in (False, True):
                 with self.subTest(grouped=grouped):
                     out = root/str(grouped)
                     with patch('compass_runner.prepare', return_value=[]), patch(
-                            'compass_runner.execute', return_value=[]) as execute:
+                            'compass_runner.execute', return_value=[score]) as execute:
                         if grouped:
                             with patch.object(suite, 'invoke', side_effect=invoke):
                                 code = suite.execute(argparse.Namespace(output=out, config=config))
@@ -452,6 +454,14 @@ with patch.object(tempfile.TemporaryDirectory, 'cleanup', cleanup), patch.object
                             standalone.write_text(json.dumps(dict(options, target=role, judge=role)))
                             code = invoke(['eval-suite','--output',str(out),'--config',str(standalone)], {})
                             summary, = out.glob('*/summary.json')
+                    results = json.loads(summary.read_bytes())['accuracy_results']
+                    self.assertEqual(results['ceval']['scores'], [])
+                    self.assertEqual(results['financeiq'], dict(status='complete', scores=[
+                        dict(subset='A', metric='accuracy', value=0, scored=2, expected=2,
+                             unit='samples', score_status='complete')]))
+                    if grouped:
+                        parent = json.loads((summary.parents[1]/'summary.json').read_bytes())
+                        self.assertEqual(parent['accuracy_results'], results)
                     self.assertEqual(code, 1)
                     self.assertEqual(execute.call_count, 1)
                     self.assertEqual(execute.call_args.args[0], 'financeiq')

@@ -74,6 +74,13 @@ class RunJournal:
             status={n:('pending' if n in selected else 'skipped') for n in available},metrics=[])
 
     def flush(self):
+        results = {name: dict(status=self.data['status'][name], scores=[]) for name in self.selected}
+        for row in self.data['metrics']:
+            name = row['run_dataset']
+            score = dict(subset=row['dataset'].removeprefix(name + '/'), metric=row['metric'], value=row['value'])
+            score.update({key: row[key] for key in ('score_status', 'scored', 'expected', 'unit') if key in row})
+            results[name]['scores'].append(score)
+        self.data['accuracy_results'] = results
         self.data['updated_at'] = datetime.now(timezone.utc).isoformat()
         self.write('summary.json', self.data)
         self._summary_published = True

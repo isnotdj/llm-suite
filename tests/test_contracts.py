@@ -200,6 +200,11 @@ class Tests(unittest.TestCase):
             journal.ready({})
             journal.start('mathbench')
             journal.merge_metrics('mathbench', [valid])
+            journal.flush()
+            compact = json.loads((root/'summary.json').read_bytes())['accuracy_results']
+            self.assertEqual(compact['mathbench']['scores'], [
+                dict(subset='A', metric='acc_1', value=75, score_status='partial',
+                     scored=1, expected=2, unit='questions')])
             for index, row in enumerate(bad, 1):
                 with self.subTest(row=index):
                     with self.assertRaises(ValueError):
@@ -447,6 +452,10 @@ class Tests(unittest.TestCase):
                 if outcome != 'empty-incomplete':
                     expected.append(('ceval/A', 75))
                 self.assertEqual([(r['dataset'], r['value']) for r in state['metrics']], expected)
+                scores = state['accuracy_results']['ceval']['scores']
+                self.assertEqual(scores, [] if outcome == 'empty-incomplete' else
+                                 [dict(subset='A', metric='accuracy', value=75)])
+                self.assertEqual(state['accuracy_results']['ceval']['status'], state['status']['ceval'])
                 self.assertEqual(state['status']['other'], 'complete')
                 self.assertEqual(state['status']['ceval'], {
                     'complete':'complete', 'failed':'failed: ValueError',

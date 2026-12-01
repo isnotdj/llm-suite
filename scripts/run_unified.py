@@ -367,6 +367,8 @@ def execute(args, *, run_phase=None, interrupts=None):
     else:
         root.mkdir(parents=True, mode=0o700)
     state = dict(run_id=root.name, overall_status='running', phases=dict.fromkeys(payloads, 'not_started'))
+    if 'accuracy' in payloads:
+        state['accuracy_results'] = {name: dict(status='not_started', scores=[]) for name in plan}
     summary_path = root/'summary.json'
     with root_summary(summary_path, state, interrupts):
         write_console(sys.stdout, f'Run directory: {root}\n')
@@ -396,7 +398,18 @@ def execute(args, *, run_phase=None, interrupts=None):
                     cmd += ['--input-plan', str(root/'accuracy-input-plan.json')]
                 state['phases'][name] = 'running'
                 atomic_json(summary_path, state)
-                code = run_phase(cmd, env)
+                try:
+                    code = run_phase(cmd, env)
+                finally:
+                    if name == 'accuracy':
+                        child_summary = root/'accuracy'/'summary.json'
+                        try:
+                            child = json.loads(child_summary.read_bytes())
+                            state['accuracy_results'] = child['accuracy_results']
+                        except FileNotFoundError:
+                            pass  # The child can stop before its first checkpoint.
+                        except (OSError, ValueError, KeyError, TypeError) as exc:
+                            diagnostic(f'Could not read accuracy results from {child_summary}: {exc}')
                 status = 'complete' if code == 0 else 'interrupted' if code in (130,143,-2,-15) else 'failed'
                 state['phases'][name] = status
                 if code:

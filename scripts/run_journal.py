@@ -126,13 +126,15 @@ def compact_accuracy_results(selected, journal, *, errors=None, partial_root=Non
         owner = None
         try:
             fields = metric_fields(row)
-            name = next((claim for _, claim in metric_owner_claims(fields) if isinstance(claim, str) and claim), None)
-            if name not in results:
+            # Attribute diagnostics to a selected dataset. Admission below
+            # still checks every claim, including invalid and unselected ones.
+            owner = next((claim for _, claim in metric_owner_claims(fields)
+                          if isinstance(claim, str) and claim in results), None)
+            if owner is None:
                 raise ValueError('Unknown accuracy dataset')
-            owner = name
-            if name not in restored:
-                normalized = metric_row(name, row, archived_summary=errors is not None)
-                results[name]['scores'].append(compact_score(name, normalized))
+            if owner not in restored:
+                normalized = metric_row(owner, row, archived_summary=errors is not None)
+                results[owner]['scores'].append(compact_score(owner, normalized))
         except (KeyError, TypeError, ValueError, RecursionError) as exc:
             if errors is None:
                 raise

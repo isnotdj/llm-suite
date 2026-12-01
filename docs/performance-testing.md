@@ -41,6 +41,8 @@ timed_trace 以及使用 OpenAI 兼容生成后端的 random、random-mm 会自�
 
 单次压测默认跳过就绪探测，可用 `--ready-check-timeout-sec` 指定正数秒数启用。原生重试期限无法中断已经发出的 HTTP 请求。vLLM 0.34.0 的 embeddings 请求体优先使用 --served-model-name，省略时使用 --model。单次转写可使用 `openai-audio` 搭配 HF ASR 或本地 `custom_audio` JSONL，纯文本 random 与音频接口的组合在预检时报错。客户端采样后会检查媒体内容，含图片或视频的 ShareGPT 样本需使用聊天接口；纯文本样本可用于 embeddings。报告中的 `dispatched` 统计通过同源校验、开始 HTTP 发送尝试的正式请求，重定向只计一次，本地组包失败计为 0。
 
+使用 vLLM 0.34.0 压测图片时，`custom_image` 的 `prompt + image_files` 格式默认将图片单独存放。原生 `openai-responses` 后端只将 `prompt` 写入请求的 `input`，这种组合即使请求成功，时延和吞吐也只反映文本负载。对于同样的非空文本和独立图片，原生 `vllm-pooling` 和 `infinity-embeddings` 也只发送文本。要测这种格式的图文请求，请使用 `openai-chat` 和 `/v1/chat/completions`。
+
 vLLM 0.34.0 原生后端负责发流、SSE 解析、成功判定和计时。生成请求沿用数据集提供的请求 ID；random 使用 --request-id-prefix 加样本序号，各轮可重复。就绪探测没有自动生成的 ID。`--random-range-ratio` 可用 `{"input":"0.25","output":"0"}` 分别设置输入和输出的长度变化比例。random 的 `--random-range-ratio` 须满足 `0 ≤ ratio < 1`，所有档位在首次发流前校验。
 
 压测镜像安装 vLLM 的音频依赖、TorchCodec 和 FFmpeg。构建时断网，用相同的本地 WAV 和 mock 服务对照原生客户端与套件的上传及结果。验证要求原生客户端与套件都成功返回转写文本。

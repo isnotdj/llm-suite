@@ -261,6 +261,28 @@ signal.pause()
                 self.assertEqual(state['accuracy_results']['financeiq'], dict(status='complete',
                     scores=[dict(subset='B', metric='accuracy', value=75), dict(subset='full', metric='accuracy', value=60)]))
 
+    def test_bad_owner_diagnostic_uses_remaining_selected_evidence(self):
+        from run_journal import compact_accuracy_results
+
+        names = ('ceval', 'financeiq')
+        good = dict(dataset='ceval/A', source='ceval/A/result.json', metric='accuracy', value=0)
+        other = dict(good, dataset='financeiq/B', source='financeiq/B/result.json', value=75)
+        for invalid in ('ceva1', 'mathbench', [], '', None):
+            for label, path in [('ceval/A', 'metrics.json'), ('full', './ceval/A/result.json'),
+                                ('ceval', 'ceval/A/result.json')]:
+                with self.subTest(invalid=invalid, label=label, path=path):
+                    bad = dict(good, run_dataset=invalid, dataset=label, source=path, value=99)
+                    journal = dict(status=dict.fromkeys(names, 'complete'), metrics=[good, bad, other])
+                    errors = []
+                    results = compact_accuracy_results(names, journal, errors=errors)
+                    self.assertEqual(results['ceval'], dict(status='unavailable',
+                        scores=[dict(subset='A', metric='accuracy', value=0)]))
+                    self.assertEqual(results['financeiq'], dict(status='complete',
+                        scores=[dict(subset='B', metric='accuracy', value=75)]))
+                    self.assertEqual(errors, ['ceval, metric row 2: metric run_dataset conflicts with owner ceval'])
+                    with self.assertRaises(ValueError):
+                        compact_accuracy_results(names, journal)
+
     def test_stop_during_worker_launch_reaps_the_returned_process(self):
         interrupts = suite.RunInterrupts()
         worker = Mock()

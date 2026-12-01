@@ -7,7 +7,7 @@ import sys
 from uuid import uuid4
 from datetime import datetime, timezone
 
-from evaluation_contracts import IncompleteSubsets, metric_row
+from evaluation_contracts import IncompleteSubsets, dataset_namespace, metric_row
 from run_inputs import diagnostic
 
 
@@ -127,12 +127,13 @@ def compact_accuracy_results(selected, journal, *, errors=None, partial_root=Non
         try:
             if isinstance(row, list) and len(row) >= 2:
                 dataset, name = row[1], None
+                source = row[4] if len(row) > 4 else None
             elif isinstance(row, dict):
-                dataset, name = row.get('dataset'), row.get('run_dataset')
+                dataset, name, source = row.get('dataset'), row.get('run_dataset'), row.get('source')
             else:
                 raise ValueError('Invalid accuracy metric row')
             if name is None and isinstance(dataset, str):
-                name = dataset.partition('/')[0]
+                name = dataset_namespace(dataset) or dataset_namespace(source) or dataset.partition('/')[0]
             if not isinstance(name, str) or name not in results:
                 raise ValueError('Unknown accuracy dataset')
             owner = name

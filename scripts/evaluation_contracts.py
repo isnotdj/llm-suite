@@ -1,6 +1,15 @@
 """Pure validation rules shared by preparation, scoring and recovery."""
 import json
 
+OPENCOMPASS_CONFIGS = {
+    'ceval': 'ceval/ceval_gen_5f30c7.py',
+    'financeiq': 'FinanceIQ/FinanceIQ_gen_e0e6b5.py',
+    'mathbench': 'MathBench/mathbench_2024_gen_19e486.py',
+    'cmrc2018': 'CLUE_CMRC/CLUE_CMRC_gen_1bd3c8.py',
+    'longbench': 'longbench/longbench_rawprompt.py',
+}
+ACCURACY_DATASETS = tuple(OPENCOMPASS_CONFIGS) + ('logiqa-zh', 'finsafetybench', 'halluqa', 'followbench')
+
 CATEGORIES = ('content', 'situation', 'style', 'format', 'mixed', 'example')
 
 
@@ -123,6 +132,15 @@ class IncompleteSubsets(ValueError):
         self.failures = failures
 
 
+def dataset_namespace(label):
+    """Return the dataset in a qualified label or run-relative artifact path."""
+    if isinstance(label, str):
+        prefix, separator, _ = label.partition('/')
+        if separator and prefix in ACCURACY_DATASETS:
+            return prefix
+    return None
+
+
 def metric_row(name, row, *, archived_summary=False):
     """Validate one publishable score and normalize historical positional rows."""
     if isinstance(row, list) and len(row) in (5, 6):
@@ -136,6 +154,12 @@ def metric_row(name, row, *, archived_summary=False):
             raise ValueError(f'missing or invalid {key}')
     if row.get('run_dataset', name) != name:
         raise ValueError('inconsistent metric dataset owner')
+    # Only a registered namespace is an owner claim. Historical subsets
+    # include unqualified names ("full") and relative names ("en/format").
+    for field in ('dataset', 'source'):
+        prefix = dataset_namespace(row.get(field))
+        if prefix is not None and prefix != name:
+            raise ValueError(f'metric {field} prefix {prefix} conflicts with owner {name}')
     if type(row.get('value')) not in (int, float):
         raise ValueError('expected a numeric score')
     checked_score(name, row['metric'], row['value'])

@@ -209,6 +209,50 @@ signal.pause()
                         self.assertIn('row 2' if status == 'running' else 'row 3', state['accuracy_archive_error'])
                         self.assertEqual(state['overall_status'], 'failed')
 
+    def test_conflicting_accuracy_owners_are_isolated_at_every_entry(self):
+        from evaluation_contracts import metric_row
+        from run_journal import RunJournal
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root/'ceval').mkdir()
+            names = ('ceval', 'financeiq')
+            good = dict(dataset='ceval/A', metric='accuracy', value=0, source='ceval/A/metrics.json')
+            foreign = dict(good, dataset='financeiq/B', value=75, source='financeiq/B/metrics.json')
+            positional = ['OpenCompass', 'financeiq/B', 'accuracy', 75, foreign['source']]
+            journal = RunJournal(root, names, names)
+            journal.merge_metrics('ceval', [good])
+            for row in (foreign, dict(foreign, run_dataset='ceval'), positional,
+                        dict(good, run_dataset='financeiq'), dict(good, source=foreign['source'])):
+                with self.subTest(row=row):
+                    with self.assertRaises(ValueError):
+                        metric_row('ceval', row)
+                    with self.assertRaises(ValueError):
+                        journal.merge_metrics('ceval', [good, row])
+                    self.assertEqual(journal.data['metrics'], [dict(good, run_dataset='ceval')])
+            for owner, label in [('ceval', 'full'), ('followbench', 'en/format')]:
+                self.assertEqual(metric_row(owner, dict(good, dataset=label, source='metrics.json'))['dataset'], label)
+
+            partial = root/'ceval'/'metrics.partial.json'
+            partial.write_text(json.dumps([foreign, good, positional]))
+            self.assertEqual(journal.read_partial_metrics('ceval'), [good])
+            for status in ('running', 'complete'):
+                rows = [foreign, ['OpenCompass', 'full', 'accuracy', 60, 'financeiq/full/metrics.json']]
+                if status == 'complete':
+                    rows.extend([dict(foreign, run_dataset='ceval'), dict(good, run_dataset='ceval')])
+                path = root/'summary.json'
+                path.write_text(json.dumps(dict(active_dataset='ceval', overall_status=status,
+                    status=dict(ceval=status, financeiq='complete'), metrics=rows)))
+                phase = 'complete' if status == 'complete' else 'failed'
+                state = dict(overall_status=phase, phases=dict(accuracy=phase), accuracy_results=dict.fromkeys(names))
+                suite.archive_accuracy(path, state)
+                self.assertEqual(state['overall_status'], 'failed')
+                self.assertIn('financeiq conflicts with owner ceval', state['accuracy_archive_error'])
+                self.assertEqual(state['accuracy_results']['ceval'], dict(status='unavailable',
+                    scores=[dict(subset='A', metric='accuracy', value=0)]))
+                self.assertEqual(state['accuracy_results']['financeiq'], dict(status='complete',
+                    scores=[dict(subset='B', metric='accuracy', value=75), dict(subset='full', metric='accuracy', value=60)]))
+
     def test_stop_during_worker_launch_reaps_the_returned_process(self):
         interrupts = suite.RunInterrupts()
         worker = Mock()

@@ -28,6 +28,7 @@ def register(parser):
     parser.add_argument('--backend', default='openai')
     parser.add_argument('--max-concurrency', type=int)
     parser.add_argument('--dataset-name')
+    parser.add_argument('--skip-tokenizer-init', action='store_true')
     parser.add_argument('--random-range-ratio', type=float, default=0)
     parser.add_argument('--random-input-len', type=int, default=1024)
     parser.add_argument('--random-output-len', type=int, default=128)
@@ -368,6 +369,9 @@ class NativeBenchmarkTests(unittest.TestCase):
         register(parser)
         for backend, path, size, expected in (
                 ('openai', '/v1/embeddings', 2, 'openai-embeddings'),
+                ('openai-chat', '/v1/embeddings', 1, 'openai-embeddings'),
+                ('openai-responses', '/v1/responses', 1, 'openai-responses'),
+                ('openai-responses', '/v1/embeddings', 1, None),
                 ('openai-embeddings', '/gateway/embeddings', 2, 'openai-embeddings'),
                 ('vllm-pooling', '/pooling', 2, 'vllm-pooling'),
                 ('vllm-pooling', '/v1/embeddings', 1, None),
@@ -381,6 +385,17 @@ class NativeBenchmarkTests(unittest.TestCase):
                 else:
                     with self.assertRaisesRegex(ValueError, 'URL must end'):
                         validate_request_mode(args, staged=False)
+
+    def test_single_can_skip_tokenizer_for_native_custom_sampler(self):
+        from perf_bench_serve import validate_request_mode
+        parser = argparse.ArgumentParser()
+        register(parser)
+        args = parser.parse_args(['--model', 'mock', '--dataset-name', 'custom',
+                                  '--base-url', 'http://localhost', '--skip-tokenizer-init'])
+        self.assertEqual(validate_request_mode(args, staged=False), 'openai')
+        args.dataset_name = 'random'
+        with self.assertRaisesRegex(ValueError, 'skip-tokenizer-init'):
+            validate_request_mode(args, staged=False)
 
     def test_goodput_and_random_batch_modes(self):
         from perf_bench_serve import prepare_argv_config, run_native

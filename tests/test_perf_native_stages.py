@@ -41,6 +41,7 @@ class NativeStages(unittest.TestCase):
             register(p)
             p.add_argument('--metadata', nargs='*')
             p.add_argument('--plot-timeline', action='store_true')
+            p.add_argument('--timeline-itl-thresholds', default='25,50')
             p.add_argument('--plot-dataset-stats', action='store_true')
             p.add_argument('--dataset-path')
             p.add_argument('--tokenizer')
@@ -119,6 +120,18 @@ class NativeStages(unittest.TestCase):
         self.assertEqual(self.launch('--validate-only'), 0)
         setup = json.loads(next((self.root/'out').glob('*/ok/setup.json')).read_text())
         self.assertEqual((setup['options']['random_input_len'], setup['options']['random_output_len']), (48, 8))
+
+    def test_late_profile_tokenizer_and_timeline_preflight(self):
+        for options, flag in ((dict(skip_tokenizer_init=True), 'skip-tokenizer-init'),
+                              (dict(plot_timeline=True, timeline_itl_thresholds='25'), 'timeline-itl-thresholds'),
+                              (dict(plot_timeline=True, timeline_itl_thresholds='25,x'), 'timeline-itl-thresholds')):
+            self.cfg['profiles'] = [dict(name='first'), dict(name='later', vllm_bench_serve=options)]
+            for argv in (['--validate-only'], []):
+                with self.subTest(options=options, argv=argv):
+                    self.assertEqual(self.launch(*argv), 1)
+                    latest = max((self.root/'out').glob('*/summary.json'))
+                    self.assertIn('later: --' + flag, latest.read_text())
+                    self.assertEqual(self.calls, [])
 
     def test_last_profile_invalid_before_first_dispatch(self):
         self.cfg['profiles'].append(dict(name='invalid', vllm_bench_serve={'random_range_ratio': 1}))

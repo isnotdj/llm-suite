@@ -48,7 +48,8 @@ def main():
     env = dict(os.environ, MOCK_TOKENIZER=str(root / 'tokenizer'), TOKENIZERS_PARALLELISM='false')
     base = f'http://127.0.0.1:{port}'
     config = json.loads((REPO/'perf.example.json').read_text())
-    config['vllm_bench_serve'].update(base_url=base, tokenizer=str(root/'tokenizer'))
+    config['vllm_bench_serve'].update(base_url=base, tokenizer=str(root/'tokenizer'),
+                                     random_range_ratio={'input': '0.25', 'output': '0'})
     config.update(profiles=[{'name':'tiny', 'vllm_bench_serve':{'random_input_len':64,'random_output_len':16}}],
                   concurrency=[1, 2], requests_per_concurrency=2, overload_concurrency=[3], soak_requests=7,
                   slo={'ttft_ms':5000, 'tpot_ms':1000})

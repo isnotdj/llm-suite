@@ -277,14 +277,19 @@ GENERATION_PATHS = {
 def validate_request_mode(args, *, staged):
     path = urlsplit(args.base_url + args.endpoint).path
     backend = args.backend
-    # Older configs select embeddings via the endpoint and a generation backend.
-    if path.endswith('/v1/embeddings') and backend not in POOLING_PATHS:
+    # Only the generation backends accepted by the 0.11 adapter used endpoint-based dispatch.
+    if path.endswith('/v1/embeddings') and backend in ('openai', 'vllm', 'openai-chat', 'openai-audio'):
         backend = 'openai-embeddings'
     pooling = backend in POOLING_PATHS
     if staged and pooling:
         raise ValueError('Staged benchmarks require generation requests; use single-run mode for embeddings')
     if pooling and args.goodput:
         raise ValueError('--goodput requires generation requests')
+    if getattr(args, 'skip_tokenizer_init', False):
+        if staged:
+            raise ValueError('--skip-tokenizer-init is incompatible with staged TTFT and TPOT measurement')
+        if args.dataset_name not in ('custom', 'custom_image', 'custom_audio'):
+            raise ValueError(f'--skip-tokenizer-init is incompatible with the {args.dataset_name} sampler')
     if getattr(args, 'self_timed', None) is not None and args.dataset_name != 'timed_trace':
         raise ValueError('--self-timed/--no-self-timed requires timed_trace')
     if args.request_id_prefix and (not args.request_id_prefix.isascii() or
@@ -299,12 +304,15 @@ def validate_request_mode(args, *, staged):
         raise ValueError('--ready-check-timeout-sec must be nonnegative')
     if args.dataset_name in ('random', 'random-mm'):
         ratio = args.random_range_ratio
-        if isinstance(ratio, str):
+        if isinstance(ratio, (float, int)):
+            ratios = (ratio,)
+        else:
             from vllm.benchmarks.datasets.datasets import _parse_range_ratio
-            ratio = _parse_range_ratio(ratio)
-        if isinstance(ratio, dict) and not {'input', 'output'} <= ratio.keys():
-            raise ValueError('--random-range-ratio requires input and output')
-        ratios = (ratio['input'], ratio['output']) if isinstance(ratio, dict) else (ratio,)
+            from vllm.benchmarks.datasets.utils import _resolve_range_ratios
+            try:
+                ratios = _resolve_range_ratios(_parse_range_ratio(ratio) if isinstance(ratio, str) else ratio)
+            except (ValueError, TypeError, OverflowError):
+                raise ValueError('--random-range-ratio requires a number or numeric input and output values') from None
         if not all(0 <= value < 1 for value in ratios):
             raise ValueError('--random-range-ratio must be in [0, 1)')
         if args.random_input_len < 0 or args.random_prefix_len < 0 or args.random_output_len < 1:
@@ -427,6 +435,13 @@ def run_native(raw, root, stage, validate_only, summary, *, measured_count=None,
             thresholds = serve.check_goodput_args(argparse.Namespace(goodput=[pair]))
             if not all(math.isfinite(value) for value in thresholds.values()):
                 raise ValueError('--goodput thresholds must be finite')
+    if getattr(args, 'plot_timeline', False):
+        try:
+            first, second = args.timeline_itl_thresholds.split(',')
+            float(first)
+            float(second)
+        except ValueError:
+            raise ValueError('--timeline-itl-thresholds requires two comma-separated numbers') from None
     export_dir = Path(args.result_dir or '.')
     export = bool(args.save_result or args.append_result)
     plots = [suffix for flag, suffix in [('plot_timeline', '.timeline.html'), ('plot_dataset_stats', '.dataset_stats.png')]

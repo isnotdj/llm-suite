@@ -139,6 +139,8 @@ timed_trace 以及使用 OpenAI 兼容生成后端的 random、random-mm 会自�
 
 分阶段修改输入长度（包括 --input-len）须显式配置 profiles。通用长度和对应数据集长度填写不同值时，阶段预检会指出冲突档位。--num-warmups 和 --probe-request-rate 在分阶段仅接受 0。引用外部音频文件的 custom_audio 使用 single。
 
+使用本地 `custom_audio` JSONL 时，保留默认的 tokenizer 初始化。音频聊天使用 `--backend openai-chat --endpoint /v1/chat/completions --enable-multimodal-chat`，请求的 `messages` 会包含 `input_audio`。若加上 `--skip-tokenizer-init`，vLLM 0.34.0 会跳过音频读取，纯文本请求也可能计为成功，此时延迟和吞吐只反映文本负载。音频转写使用 `--backend openai-audio --endpoint /v1/audio/transcriptions`，保持默认关闭的多模态聊天选项，以文件形式上传音频。
+
 单次压测默认跳过就绪探测，可用 `--ready-check-timeout-sec` 指定正数秒数启用。原生重试期限无法中断已经发出的 HTTP 请求。vLLM 0.34.0 的 embeddings 请求体优先使用 --served-model-name，省略时使用 --model。单次转写可使用 `openai-audio` 搭配 HF ASR 或本地 `custom_audio` JSONL，纯文本 random 与音频接口的组合在预检时报错。客户端采样后会检查媒体内容，含图片或视频的 ShareGPT 样本需使用聊天接口；纯文本样本可用于 embeddings。报告中的 `dispatched` 统计通过同源校验、开始 HTTP 发送尝试的正式请求，重定向只计一次，本地组包失败计为 0。
 
 使用 vLLM 0.34.0 压测图片时，`custom_image` 的 `prompt + image_files` 格式默认将图片单独存放。原生 `openai-responses` 后端只将 `prompt` 写入请求的 `input`，这种组合即使请求成功，时延和吞吐也只反映文本负载。要测这种格式的图文请求，请使用 `openai-chat` 和 `/v1/chat/completions`。

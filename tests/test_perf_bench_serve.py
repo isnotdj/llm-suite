@@ -20,6 +20,17 @@ from run_perf import main
 
 @unittest.skipUnless(find_spec('vllm'), 'requires native vLLM')
 class PublishedBenchmarkExamples(unittest.TestCase):
+    def test_native_host_port_addresses(self):
+        from perf_bench_serve import prepare_benchmark_address
+
+        for host, authority in [('::1', '[::1]'), ('[::1]', '[::1]'),
+                                ('127.0.0.1', '127.0.0.1'), ('model', 'model')]:
+            with self.subTest(host=host):
+                args = argparse.Namespace(host=host, port=8000, endpoint='/v1/completions', base_url=None)
+                origin = prepare_benchmark_address(args)
+                self.assertEqual(args.base_url, f'http://{authority}:8000')
+                self.assertEqual(str(origin), args.base_url)
+
     def test_chat_coding_profiles_parse_with_native_cli(self):
         import re
         import yaml
@@ -38,6 +49,13 @@ class PublishedBenchmarkExamples(unittest.TestCase):
                 args = config['profiles'][0]['vllm_bench_serve']['_namespace']
                 self.assertEqual((args.dataset_name, args.backend), ('custom', 'openai-chat'))
                 self.assertTrue(args.skip_chat_template)
+
+
+def mock_native_utils():
+    return patch.dict(sys.modules, {
+        'vllm.utils.argparse_utils': SimpleNamespace(FlexibleArgumentParser=argparse.ArgumentParser),
+        'vllm.utils.network_utils': SimpleNamespace(join_host_port=lambda host, port: f'{host}:{port}'),
+    })
 
 
 class MockSession:
@@ -92,7 +110,7 @@ def register(parser):
 
 class NativeBenchmarkTests(unittest.TestCase):
     def setUp(self):
-        self.enterContext(patch.dict(sys.modules, {'vllm.utils.argparse_utils': SimpleNamespace(FlexibleArgumentParser=argparse.ArgumentParser)}))
+        self.enterContext(mock_native_utils())
     def test_archive_error_survives_diagnostic_pipe_failure(self):
         from contextlib import redirect_stderr
         from run_perf import _run

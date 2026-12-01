@@ -29,6 +29,8 @@ perf-suite --config /workspace/perf.native.json --output /outputs
 
 公共官方参数集中在顶层 `vllm_bench_serve`。profile 的 `header` 按名称逐项覆盖公共请求头，同名忽略大小写，其余继承。每个 `profiles[]` 有独立名字和可选的同名参数块，可覆盖数据集、种子、采样参数和长度。示例第一档随机输入 4096 tokens，官方输出长度参数 1536。实际输出受服务的 EOS 行为影响。真实数据按官方数据源的采样和长度规则配置，例如 ShareGPT 使用 `dataset_name: "sharegpt"` 和容器内的 `dataset_path`，同时移除随机数据专用参数。
 
+IPv6 连接可写 `--host ::1 --port 8000` 或 `--host '[::1]' --port 8000`。填写完整 URL 时，地址需加方括号，例如 `--base-url 'http://[::1]:8000'`。
+
 random、random-mm、random-rerank 和 prefix_repetition 由客户端生成样本，须省略 `--dataset-path`。使用 `random-rerank` 并开启 `--no-reranker` 时，`--num-prompts` 和 `--random-batch-size` 都至少为 2。
 timed_trace 使用 `openai` 或 `vllm` completions 后端。
 openai-embeddings-chat、openai-embeddings-clip 和 openai-embeddings-vlm2vec 每次接收一段对话；使用 random 时 batch size 设为 1。

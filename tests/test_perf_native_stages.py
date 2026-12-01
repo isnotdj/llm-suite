@@ -13,12 +13,12 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'scripts'))
 from run_perf import main
-from test_perf_bench_serve import MockSession, register
+from test_perf_bench_serve import MockSession, mock_native_utils, register
 
 
 class NativeStages(unittest.TestCase):
     def setUp(self):
-        self.enterContext(patch.dict(sys.modules, {'vllm.utils.argparse_utils': SimpleNamespace(FlexibleArgumentParser=argparse.ArgumentParser)}))
+        self.enterContext(mock_native_utils())
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()

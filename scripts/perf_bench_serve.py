@@ -238,11 +238,13 @@ def export_manifest_checksum(summary):
 def prepare_benchmark_address(args):
     """Set the service root used by vLLM for both measured and profiler requests."""
     from yarl import URL
-    if args.base_url is None and '/' in args.host:
-        raise ValueError('--host must contain only the hostname or bracketed IPv6 address')
-    base = args.base_url if args.base_url is not None else f'http://{args.host}:{args.port}'
-    # v0.11 concatenates strings and checks for a literal lowercase https://
-    # when creating its TLS connector. Pass the validated spelling to vLLM.
+    base = args.base_url
+    if base is None:
+        from vllm.utils.network_utils import join_host_port
+        if '/' in args.host:
+            raise ValueError('--host must contain only a hostname or IP address')
+        base = 'http://' + join_host_port(args.host, args.port)
+    # vLLM checks for a literal lowercase https:// when configuring TLS.
     base = parse_base_url(base, 'Benchmark base URL').geturl().rstrip('/')
     if not args.endpoint.startswith('/') or args.endpoint.startswith('//'):
         raise ValueError('--endpoint must be a path starting with a single slash')

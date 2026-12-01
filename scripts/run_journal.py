@@ -62,35 +62,58 @@ class JournalWriteError(OSError):
     """A shared run checkpoint could not be committed."""
 
 
-def compact_accuracy_results(selected, journal):
-    """Project the journal's status and metric rows, including older positional rows."""
+def compact_score(name, row):
+    dataset = row['dataset']
+    if not isinstance(dataset, str) or not dataset:
+        raise ValueError('Invalid accuracy dataset name')
+    if not isinstance(row['metric'], str) or not row['metric'].strip() or type(row['value']) not in (int, float):
+        raise ValueError('Invalid accuracy metric name or value')
+    checked_score(name, row['metric'], row['value'])
+    score = dict(subset=dataset.removeprefix(name + '/'), metric=row['metric'], value=row['value'])
+    if 'score_status' in row:
+        if row['score_status'] not in ('partial', 'complete'):
+            raise ValueError('Invalid score_status')
+        score['score_status'] = row['score_status']
+    if 'scored' in row or 'expected' in row:
+        counts = metric_coverage(row['scored'], row['expected'], row.get('unit', 'samples'))
+        score.update({key: counts[key] for key in ('scored', 'expected', 'unit')})
+    return score
+
+
+def compact_accuracy_results(selected, journal, *, errors=None):
+    """Live checkpoints are strict. During recovery retain each independently valid score."""
     states, rows = journal['status'], journal['metrics']
     if not isinstance(states, dict) or not isinstance(rows, list):
         raise ValueError('Invalid accuracy status or metrics')
-    results = {name: dict(status=states[name], scores=[]) for name in selected}
-    if not all(isinstance(item['status'], str) for item in results.values()):
-        raise ValueError('Invalid accuracy dataset status')
-    for row in rows:
-        if isinstance(row, list):
-            row = dict(zip(METRIC_FIELDS, row))
-        if not isinstance(row, dict):
-            raise ValueError('Invalid accuracy metric row')
-        dataset = row['dataset']
-        if not isinstance(dataset, str) or not dataset:
-            raise ValueError('Invalid accuracy dataset name')
-        name = row.get('run_dataset') or dataset.partition('/')[0]
-        if not isinstance(row['metric'], str) or type(row['value']) not in (int, float):
-            raise ValueError('Invalid accuracy metric name or value')
-        checked_score(name, row['metric'], row['value'])
-        score = dict(subset=dataset.removeprefix(name + '/'), metric=row['metric'], value=row['value'])
-        if 'score_status' in row:
-            if row['score_status'] not in ('partial', 'complete'):
-                raise ValueError('Invalid score_status')
-            score['score_status'] = row['score_status']
-        if 'scored' in row or 'expected' in row:
-            counts = metric_coverage(row['scored'], row['expected'], row.get('unit', 'samples'))
-            score.update({key: counts[key] for key in ('scored', 'expected', 'unit')})
-        results[name]['scores'].append(score)
+    results = {}
+    for name in selected:
+        status = states.get(name)
+        if not isinstance(status, str) or not status:
+            if errors is None:
+                raise ValueError(f'{name}: invalid accuracy dataset status')
+            errors.append(f'{name}: invalid accuracy dataset status')
+            status = 'unavailable'
+        results[name] = dict(status=status, scores=[])
+    for index, row in enumerate(rows, 1):
+        owner = None
+        try:
+            if isinstance(row, list):
+                row = dict(zip(METRIC_FIELDS, row))
+            if not isinstance(row, dict):
+                raise ValueError('Invalid accuracy metric row')
+            name = row.get('run_dataset')
+            if name is None and isinstance(row.get('dataset'), str):
+                name = row['dataset'].partition('/')[0]
+            if not isinstance(name, str) or name not in results:
+                raise ValueError('Unknown accuracy dataset')
+            owner = name
+            results[name]['scores'].append(compact_score(name, row))
+        except (KeyError, TypeError, ValueError) as exc:
+            if errors is None:
+                raise
+            if owner is not None:
+                results[owner]['status'] = 'unavailable'
+            errors.append(f'{owner or "unknown dataset"}, metric row {index}: {exc}')
     return results
 
 

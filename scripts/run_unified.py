@@ -289,25 +289,38 @@ def invoke(command, env, *, launch=nullcontext):
 def archive_accuracy(child_path, state):
     phase = state['phases']['accuracy']
     selected = state['accuracy_results'].keys()
+    errors = []
     try:
         child = json.loads(child_path.read_bytes())
-        results = compact_accuracy_results(selected, child)
-        child_status = child['overall_status']
-        state['accuracy_results'] = results
+        results = compact_accuracy_results(selected, child, errors=errors)
+    except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
+        results = {name: dict(status='unavailable', scores=[]) for name in selected}
+        errors.append(f'{type(exc).__name__}: {exc}')
+    else:
+        child_status = child.get('overall_status')
+        if child_status not in ('complete', 'failed', 'interrupted'):
+            errors.append('accuracy worker stopped before publishing a terminal summary')
+        elif phase == 'running':
+            # A signal can arrive after the child committed and before wait() returned.
+            phase = state['phases']['accuracy'] = child_status
+
+        outcome = state['overall_status'] if phase == 'running' else phase
+        stopped = 'interrupted' if outcome == 'interrupted' else 'failed'
+        for name, result in results.items():
+            if result['status'] in ('pending', 'running'):
+                errors.append(f"{name}: last checkpoint was {result['status']}")
+                result['status'] = 'not_run' if result['status'] == 'pending' else stopped
         if phase == 'complete' and (child_status != 'complete' or
                 any(item['status'] != 'complete' for item in results.values())):
-            error = 'worker exited successfully with incomplete results'
-        else:
-            if phase == 'running' and child_status in ('complete', 'failed', 'interrupted'):
-                state['phases']['accuracy'] = child_status
-            state.pop('accuracy_archive_error', None)
-            return
-    except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
-        error = f'{type(exc).__name__}: {exc}'
-        state['accuracy_results'] = {name: dict(status='unavailable', scores=[]) for name in selected}
-    state['accuracy_archive_error'] = f'{child_path}: {error}'
-    if state['overall_status'] == 'complete':
-        state['overall_status'] = 'failed'
+            errors.append('worker exited successfully with incomplete results')
+
+    state['accuracy_results'] = results
+    if errors:
+        state['accuracy_archive_error'] = f'{child_path}: ' + '; '.join(errors)
+        if state['overall_status'] == 'complete':
+            state['overall_status'] = 'failed'
+    else:
+        state.pop('accuracy_archive_error', None)
 
 
 @contextmanager

@@ -113,6 +113,54 @@ signal.pause()
                     self.assertEqual(result['scores'], [dict(subset='A', metric='accuracy', value=75)])
                 self.assertEqual('accuracy_archive_error' in report, case in ('missing', 'corrupt', 'inconsistent'))
 
+    def test_accuracy_recovers_each_dataset_from_the_last_checkpoint(self):
+        names = ['ceval', 'financeiq', 'mathbench']
+        for case in ('killed', 'interrupted', 'bad_score', 'unowned_row', 'missing_status'):
+            with self.subTest(case=case), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                data = root/'data'
+                data.mkdir()
+                mapping = root/'map.json'
+                mapping.write_text(json.dumps(dict(version=1, datasets=dict.fromkeys(names, str(data)))))
+                config = root/'config'
+                config.write_text(json.dumps(dict(model=self.model, execution=dict(
+                    accuracy=dict(datasets=names, dataset_map=str(mapping))))))
+                output = root/'out'
+                unfinished = case in ('killed', 'interrupted')
+                def worker(cmd, env):
+                    folder = next(output.iterdir())/'accuracy'
+                    folder.mkdir()
+                    states = dict.fromkeys(names, 'complete')
+                    rows = [dict(dataset='financeiq/A', metric='accuracy', value=0)]
+                    if unfinished:
+                        states.update(financeiq='running', mathbench='pending')
+                    elif case == 'bad_score':
+                        rows.append(dict(dataset='financeiq/B', metric='accuracy', value=101))
+                    elif case == 'unowned_row':
+                        rows.append(None)
+                    else:
+                        del states['financeiq']
+                    rows.append(['OpenCompass', 'ceval/A', 'accuracy', 75, 'A/metrics.json'])
+                    (folder/'summary.json').write_text(json.dumps(dict(status=states, metrics=rows,
+                        overall_status='running' if unfinished else 'complete')))
+                    if case == 'killed':
+                        return subprocess.run([sys.executable, '-c',
+                            'import os, signal; os.kill(os.getpid(), signal.SIGKILL)']).returncode
+                    return 143 if case == 'interrupted' else 0
+
+                code = suite.execute(argparse.Namespace(output=output, config=config), run_phase=worker)
+                report = json.loads(next(output.glob('*/summary.json')).read_bytes())
+                self.assertEqual(code, {'killed': 137, 'interrupted': 143}.get(case, 1))
+                self.assertEqual(report['overall_status'], 'interrupted' if case == 'interrupted' else 'failed')
+                self.assertIn('accuracy_archive_error', report)
+                results = report['accuracy_results']
+                self.assertEqual(results['ceval'], dict(status='complete', scores=[
+                    dict(subset='A', metric='accuracy', value=75)]))
+                expected = {'killed':'failed', 'interrupted':'interrupted', 'unowned_row':'complete'}
+                self.assertEqual(results['financeiq'], dict(status=expected.get(case, 'unavailable'), scores=[
+                    dict(subset='A', metric='accuracy', value=0)]))
+                self.assertEqual(results['mathbench']['status'], 'not_run' if unfinished else 'complete')
+
     def test_stop_during_worker_launch_reaps_the_returned_process(self):
         interrupts = suite.RunInterrupts()
         worker = Mock()

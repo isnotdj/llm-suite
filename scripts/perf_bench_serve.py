@@ -126,14 +126,22 @@ def connection_argv(api_url, argv):
 
 def effective_options(args, explicit, profile=None):
     """Resolve the length aliases applied by vLLM 0.34 before it samples."""
-    output_fields = ('random_output_len', 'sharegpt_output_len', 'custom_output_len',
-                     'hf_output_len', 'spec_bench_output_len', 'prefix_repetition_output_len')
-    for alias, targets in (('input_len', ('random_input_len',)), ('output_len', output_fields)):
+    # vLLM writes every alias target, but each sampler only reads its own fields.
+    input_fields = {'random_input_len': ('random', 'random-mm', 'random-rerank')}
+    output_fields = {
+        'random_output_len': ('random', 'random-mm'),
+        'sharegpt_output_len': ('sharegpt',),
+        'custom_output_len': ('custom', 'custom_audio', 'custom_image'),
+        'hf_output_len': ('hf',),
+        'spec_bench_output_len': ('spec_bench',),
+        'prefix_repetition_output_len': ('prefix_repetition',),
+    }
+    for alias, targets in (('input_len', input_fields), ('output_len', output_fields)):
         value = getattr(args, alias, None)
         if value is None:
             continue
-        for target in targets:
-            if profile and target in explicit and getattr(args, target) != value:
+        for target, datasets in targets.items():
+            if profile and args.dataset_name in datasets and target in explicit and getattr(args, target) != value:
                 flags = [key.replace('_', '-') for key in (alias, target)]
                 raise BenchmarkArgumentError(f'{profile}: --{flags[0]} conflicts with --{flags[1]}')
             setattr(args, target, value)
@@ -256,7 +264,9 @@ def validate_request_mode(args, *, staged):
                                    not args.request_id_prefix.isprintable() or args.request_id_prefix[0] == ' '):
         raise ValueError('--request-id-prefix must form a printable ASCII header without leading whitespace')
     num_prompts = getattr(args, 'num_prompts', None)
-    if num_prompts is not None and num_prompts <= 0:
+    # These native samplers interpret a nonpositive count as all records.
+    full_dataset = args.dataset_name in ('custom', 'custom_audio', 'custom_image', 'spec_bench', 'speed_bench')
+    if num_prompts is not None and num_prompts <= 0 and (staged or not full_dataset):
         raise ValueError('--num-prompts must be positive')
     if (getattr(args, 'ready_check_timeout_sec', None) or 0) < 0:
         raise ValueError('--ready-check-timeout-sec must be nonnegative')
@@ -342,8 +352,8 @@ def prepare_percentiles(args, *, staged):
 def validate_arrival_rate(args):
     if not args.request_rate > 0:
         raise ValueError('--request-rate must be positive (inf for unlimited)')
-    if not math.isfinite(args.burstiness) or args.burstiness <= 0:
-        raise ValueError('--burstiness must be finite and positive')
+    if not args.burstiness > 0:
+        raise ValueError('--burstiness must be positive (inf for fixed intervals)')
     start, end = args.ramp_up_start_rps, args.ramp_up_end_rps
     if args.ramp_up_strategy is None:
         if start is not None or end is not None:
@@ -535,7 +545,9 @@ def archive_measurement(serve, args, root, result, counts, artifacts, summary, o
         result['errors'] = [redact_values(error, secrets) if isinstance(error, str) else error
                             for error in result['errors']]
     artifacts['result'] = 'failed'
-    atomic_json(root/'vllm-result.json', result)
+    # Keep the suite archive strict JSON and leave native exports in vLLM's format.
+    archived = dict(result, burstiness='inf') if result.get('burstiness') == math.inf else result
+    atomic_json(root/'vllm-result.json', archived)
     artifacts['result'] = 'complete'
     if not consistent:
         raise ValueError('vLLM request counts could not be reconciled')

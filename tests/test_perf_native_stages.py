@@ -1117,7 +1117,7 @@ class NativeStages(unittest.TestCase):
     def test_late_profile_invalid_burstiness_prevents_all_traffic(self):
         opts = dict(burstiness=0)
         self.cfg['profiles'].append(dict(name='later', vllm_bench_serve=opts))
-        for value in (0, -1, 'nan', 'inf'):
+        for value in (0, -1, 'nan', '-inf'):
             opts['burstiness'] = value
             for flags in (['--validate-only'], []):
                 self.assertEqual(self.launch(*flags), 1)

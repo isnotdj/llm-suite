@@ -306,19 +306,45 @@ class NativeBenchmarkTests(unittest.TestCase):
                         else:
                             self.assertEqual(run_native(raw, Path(tmp), 'all', True, {}), 'validated')
 
+    def test_profile_alias_checks_only_active_dataset_fields(self):
+        from perf_bench_serve import BenchmarkArgumentError, effective_options
+        args = SimpleNamespace(dataset_name='sharegpt', input_len=32, output_len=128,
+                               random_input_len=64, random_output_len=1536, sharegpt_output_len=256)
+        explicit = {'random_input_len', 'random_output_len'}
+        with self.assertRaisesRegex(BenchmarkArgumentError, 'sharegpt-output-len'):
+            effective_options(args, explicit | {'sharegpt_output_len'}, 'chat')
+        effective_options(args, explicit, 'chat')
+        self.assertEqual(args.sharegpt_output_len, 128)
+
+    def test_full_dataset_count(self):
+        from perf_bench_serve import validate_request_mode
+        parser = argparse.ArgumentParser()
+        register(parser)
+        for dataset in ('custom', 'custom_audio', 'custom_image', 'spec_bench', 'speed_bench', 'random'):
+            args = parser.parse_args(['--model', 'mock', '--dataset-name', dataset, '--base-url', 'http://localhost'])
+            if dataset == 'custom_audio':
+                args.backend, args.endpoint = 'openai-audio', '/v1/audio/transcriptions'
+            for count in (0, -3):
+                args.num_prompts = count
+                for staged in (False, True):
+                    with self.subTest(dataset=dataset, count=count, staged=staged):
+                        if staged or dataset == 'random':
+                            with self.assertRaisesRegex(ValueError, 'num-prompts'):
+                                validate_request_mode(args, staged=staged)
+                        else:
+                            self.assertEqual(validate_request_mode(args, staged=staged), args.backend)
+
     def test_single_traffic_preflight(self):
         from perf_bench_serve import prepare_argv_config, run_native
         benchmarks = ModuleType('vllm.benchmarks')
         benchmarks.serve = SimpleNamespace(add_cli_args=register)
         with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, {'vllm.benchmarks': benchmarks}), \
                 patch('perf_bench_serve.version', return_value='0.34.0'):
-            for flag, valid in (('request-rate', ['0.5', 'inf']), ('burstiness', ['0.5'])):
+            for flag, valid in (('request-rate', ['0.5', 'inf']), ('burstiness', ['0.5', 'inf'])):
                 invalid = ['nan', '0', '-1', '-inf']
-                if flag == 'burstiness':
-                    invalid.append('inf')
                 for value in valid + invalid:
-                    opts = {'model': 'mock', flag: value}
-                    argv = ['--model', 'mock', f'--{flag}={value}']
+                    opts = {'model': 'mock', 'request-rate': '4', flag: value}
+                    argv = [f'--{key}={item}' for key, item in opts.items()]
                     for raw in ({'vllm_bench_serve': opts}, prepare_argv_config({'bench': argv})):
                         with self.subTest(flag=flag, value=value, argv='_namespace' in raw['vllm_bench_serve']):
                             if value in invalid:

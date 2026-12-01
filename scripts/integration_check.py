@@ -31,9 +31,10 @@ def fixtures(root):
         if name=='ceval':
             for cfg in load_configs(name,str(data),{}):
                 for split in ('dev','val','test'):
+                    answer = 'B' if split == 'val' else 'A'
                     write_csv(data/split/(cfg['name']+'_'+split+'.csv'),
                         ['id','question','A','B','C','D','answer','explanation'],
-                        [[i,'Choose A','A','B','C','D','A',''] for i in range(5)])
+                        [[i,'Choose '+answer,'A','B','C','D',answer,''] for i in range(5)])
         elif name=='financeiq':
             for cfg in load_configs(name,str(data),{}):
                 for split in ('dev','test'):
@@ -167,6 +168,10 @@ class API(BaseHTTPRequestHandler):
 def main():
     root=Path(tempfile.mkdtemp(prefix='compass-integration-'))
     paths=fixtures(root)
+    ceval_options = dict(subsets=['ceval-computer_network'], limit=1)
+    for options, expected in [(ceval_options, 'A'), (dict(ceval_options, split='val'), 'B')]:
+        task, = prepare('ceval', paths['ceval'], options)
+        assert task['references'] == [expected]
     API.invalid_hallu_question = json.loads((Path(paths['halluqa'])/'HalluQA.json').read_text())[0]['Question']
     mapping=root/'map.json';mapping.write_text(json.dumps(dict(version=1,root='/',datasets=paths)))
     server=ThreadingHTTPServer(('127.0.0.1',0),API)

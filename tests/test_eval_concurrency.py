@@ -1,6 +1,8 @@
+from contextlib import ExitStack
 import json
 from io import StringIO
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -168,20 +170,253 @@ class AccuracyConcurrencyTest(unittest.TestCase):
             failure = json.loads(path.with_suffix('.failure.json').read_text())
             self.assertEqual((failure['phase'], failure['ordinal']), ('input', 2))
 
+    def test_sigterm_recovers_only_published_score_artifacts(self):
+        program = """
+import os, signal, sys
+from pathlib import Path
+from unittest.mock import patch
+import run_journal, run_suite
+
+def run(output):
+    root, boundary = Path(sys.argv[1]), sys.argv[2]
+    journal = run_suite.ACTIVE_RUN = run_journal.RunJournal(root, ['ceval'], ['ceval'])
+    journal.ready({})
+    journal.start('ceval')
+    stage = root/'ceval'
+    stage.mkdir()
+    row = ['OpenCompass','ceval/A','accuracy',75,'ceval/A/metrics.json']
+    subset = stage/'A'
+    subset.mkdir()
+    run_suite.save(subset/'metrics.json', {'metrics': {'accuracy':75}})
+    def stop():
+        os.kill(os.getpid(), signal.SIGTERM)
+    if boundary == 'subset':
+        stop()
+    run_suite.save(stage/'metrics.partial.json', [row])
+    if boundary == 'checkpoint':
+        stop()
+
+    write = run_journal.atomic_json
+    def publish(path, data):
+        if boundary == 'before-replace':
+            stop()
+        write(path, data)
+        if boundary == 'after-replace':
+            stop()
+    with patch.object(run_journal, 'atomic_json', publish):
+        journal.record('ceval', [row])
+    def finish(path, data):
+        write(path, data)
+        stop()
+    with patch.object(run_journal, 'atomic_json', finish):
+        journal.finish()
+run_suite._main = run
+sys.exit(run_suite.cli())
+"""
+        for boundary in ('subset', 'checkpoint', 'before-replace', 'after-replace', 'finished'):
+            with self.subTest(boundary=boundary), tempfile.TemporaryDirectory() as tmp:
+                proc = subprocess.run([sys.executable, '-c', program, tmp, boundary],
+                                      capture_output=True, timeout=5, env=dict(os.environ, PYTHONPATH=str(SCRIPTS)))
+                self.assertEqual(proc.returncode, 143, proc.stderr)
+                report = json.loads((Path(tmp)/'summary.json').read_text())
+                finished = boundary == 'finished'
+                self.assertEqual(report['overall_status'], 'complete' if finished else 'interrupted')
+                self.assertEqual(report['status']['ceval'],
+                                 'complete' if boundary in ('after-replace', 'finished') else 'interrupted')
+                self.assertEqual([row['value'] for row in report['metrics']], [] if boundary == 'subset' else [75])
+                self.assertEqual([error['type'] for error in report['errors']], [] if finished else ['SuiteInterrupted'])
+
+    def test_signal_at_accuracy_summary_commit_boundaries(self):
+        program = """
+import json, signal, sys
+from pathlib import Path
+from unittest.mock import patch
+import compass_runner, run_suite
+
+root, artifact, timing, terminal = sys.argv[1:]
+root = Path(root)
+role = dict(model='test', base_url='http://localhost/v1')
+mapping = root/'map.json'
+data = root/'inputs'
+data.mkdir()
+mapping.write_text(json.dumps(dict(version=1, datasets=dict(ceval=str(data)))))
+config = root/'config.json'
+config.write_text(json.dumps(dict(datasets=['ceval'], target=role, judge=role, dataset_map=str(mapping))))
+sys.argv = ['suite', '--validate-only', '--config', str(config), '--output', str(root/'out')]
+replace = Path.replace
+
+def publish(source, target):
+    at_boundary = target.name == artifact and (
+        artifact != 'summary.json' or json.loads(source.read_bytes())['overall_status'] == terminal)
+    if at_boundary and timing == 'before':
+        signal.raise_signal(signal.SIGTERM)
+    result = replace(source, target)
+    if at_boundary and timing == 'after':
+        signal.raise_signal(signal.SIGTERM)
+    return result
+
+def prepare(*args):
+    if terminal == 'failed':
+        raise ValueError('fixture preparation failed')
+    return []
+
+with patch.object(Path, 'replace', publish), patch.object(compass_runner, 'prepare', prepare), patch.object(run_suite, 'setup_snapshot', return_value={}):
+    sys.exit(run_suite.cli())
+"""
+        for terminal, artifact in [('preparing', 'summary.json'), ('validated', 'validation.json'), ('validated', 'summary.json'),
+                                   ('failed', 'summary.json')]:
+            for timing in ('before', 'after'):
+                with self.subTest(terminal=terminal, artifact=artifact, timing=timing), tempfile.TemporaryDirectory() as tmp:
+                    result = subprocess.run([sys.executable, '-c', program, tmp, artifact, timing, terminal],
+                                            env=dict(os.environ, PYTHONPATH=str(SCRIPTS)), capture_output=True, timeout=8)
+                    self.assertEqual(result.returncode, 143, result.stderr)
+                    root, = (Path(tmp)/'out').iterdir()
+                    report = json.loads((root/'summary.json').read_bytes())
+                    committed = terminal != 'preparing' and artifact == 'summary.json' and timing == 'after'
+                    self.assertEqual(report['overall_status'], terminal if committed else 'interrupted')
+                    self.assertEqual(report['status']['ceval'], 'validated' if committed and terminal == 'validated' else 'not_run')
+                    errors = [error['type'] for error in report['errors']]
+                    terminal_errors = ['ValueError'] if terminal == 'failed' else []
+                    self.assertEqual(errors, terminal_errors if committed else ['SuiteInterrupted'])
+                    has_validation = terminal == 'validated' and (artifact == 'summary.json' or timing == 'after')
+                    self.assertEqual((root/'validation.json').exists(), has_validation)
+                    if has_validation:
+                        self.assertEqual(json.loads((root/'validation.json').read_bytes()),
+                                         dict(status='passed', datasets=['ceval'], api_calls=0))
+
+    def test_interrupt_exits_with_unread_full_output_pipe(self):
+        # The parent sends the signal only after the child reaches the named
+        # phase. Both destinations stay connected and unread until process exit.
+        program = """
+import os, signal, sys, time
+from eval_concurrency import write_records
+from pathlib import Path
+import run_suite
+from run_journal import RunJournal
+
+def run(output):
+    phase, directory, ready, *blocked = sys.argv[1:]
+    journal = run_suite.ACTIVE_RUN = RunJournal(Path(directory), ['ceval'], ['ceval'])
+    journal.ready({})
+    journal.start('ceval')
+    output.protect(['private-marker'])
+    for fd in blocked:
+        os.write(int(fd), b'private-marker')
+    if phase in ('progress', 'damaged'):
+        stage = Path(directory)/'ceval'
+        stage.mkdir()
+        # 1e999 parses as infinity despite being valid JSON number syntax.
+        metrics = '[["CEval"], ["CEval","bad","accuracy",1e999,"test"], ["CEval","range","accuracy",125,"test"], {"dataset":"bad","metric":"accuracy","value":75,"source":"test","scored":8,"expected":4,"coverage":2}, ["CEval","math","accuracy",75,"test"]]'
+        (stage/'metrics.partial.json').write_text('[' if phase == 'damaged' else metrics)
+
+        def worker(_):
+            # Fill the filter socket as well as the external pipe, after the
+            # real tqdm has opened. Resume blocking writes before signaling.
+            os.set_blocking(2, False)
+            try:
+                for chunk in (b'x' * 65536, b'x'):
+                    quiet = 0
+                    while quiet < 5:
+                        try:
+                            os.write(2, chunk)
+                            quiet = 0
+                        except BlockingIOError:
+                            quiet += 1
+                            time.sleep(.01)
+            finally:
+                os.set_blocking(2, True)
+            os.write(int(ready), b'R')
+            time.sleep(60)
+        write_records(stage/'samples.jsonl', worker, [0], 1, 1, progress_label='accuracy ceval target')
+    if phase == 'execution':
+        os.write(int(ready), b'R')
+        while True:
+            signal.pause()
+    journal.record('ceval', [])
+    journal.finish()
+    output.drain.callback(os.write, int(ready), b'R')
+    return 0
+
+run_suite._main = run
+sys.exit(run_suite.cli())
+"""
+        for phase, blocked, sig in [
+            ('execution', (1,), signal.SIGTERM),
+            ('execution', (2,), signal.SIGTERM),
+            ('progress', (2,), signal.SIGTERM),
+            ('damaged', (2,), signal.SIGINT),
+            ('cleanup', (1,), signal.SIGTERM),
+            ('cleanup', (1, 2), signal.SIGTERM),
+            ('cleanup', (1, 2), signal.SIGINT),
+        ]:
+            with self.subTest(phase=phase, blocked=blocked, sig=sig), ExitStack() as stack:
+                directory = stack.enter_context(tempfile.TemporaryDirectory())
+                streams = {1: subprocess.DEVNULL, 2: subprocess.DEVNULL}
+                for fd in blocked:
+                    reader, writer = os.pipe()
+                    stack.callback(os.close, reader)
+                    stack.callback(os.close, writer)
+                    os.set_blocking(writer, False)
+                    for chunk in (b'x' * 4096, b'x'):
+                        try:
+                            while True:
+                                os.write(writer, chunk)
+                        except BlockingIOError:
+                            pass
+                    os.set_blocking(writer, True)
+                    streams[fd] = writer
+                ready, notify = os.pipe()
+                stack.callback(os.close, ready)
+                stack.callback(os.close, notify)
+                args = [sys.executable, '-c', program, phase, directory, str(notify), *map(str, blocked)]
+                with subprocess.Popen(args, stdout=streams[1], stderr=streams[2], pass_fds=(notify,),
+                                      env=dict(os.environ, PYTHONPATH=str(SCRIPTS))) as process:
+                    try:
+                        self.assertTrue(select.select([ready], [], [], 5)[0])
+                        self.assertEqual(os.read(ready, 1), b'R')
+                        process.send_signal(sig)
+                        self.assertEqual(process.wait(timeout=3), 128 + sig)
+                    finally:
+                        if process.poll() is None:
+                            process.kill()
+                state = json.loads((Path(directory)/'summary.json').read_text())
+                expected = 'complete' if phase == 'cleanup' else 'interrupted'
+                self.assertEqual(state['overall_status'], expected)
+                self.assertEqual(state['status']['ceval'], expected)
+                if phase == 'progress':
+                    self.assertEqual([(r['dataset'], r['value']) for r in state['metrics']], [('math', 75)])
+                    for index in (1, 2, 3, 4):
+                        self.assertTrue(any(f'metrics.partial.json row {index}:' in row['detail']
+                                            for row in state['errors']))
+                if phase == 'damaged':
+                    self.assertTrue(any(row['type'] == 'JSONDecodeError' for row in state['errors']))
+
     def test_interrupt_exits_before_worker_timeout(self):
         program = """
-import sys, time
+import os, sys, threading, time
 import run_suite
 from run_journal import RunJournal
 from pathlib import Path
 from eval_concurrency import write_records
 p = Path(sys.argv[1])
+release, logged = threading.Event(), threading.Event()
+original_finalize = run_suite.finalize_failure
+def finalize(*args, **kwargs):
+    release.set()
+    assert logged.wait(2)
+    original_finalize(*args, **kwargs)
+run_suite.finalize_failure = finalize
 def slow(i):
     if i == 0:
         return dict(id=0)
     p.with_suffix('.started').touch()
+    release.wait()
+    for fd in (1, 2):
+        os.write(fd, b'worker=interrupt-test-secret')
+    logged.set()
     time.sleep(60)
-def run():
+def run(output):
+    output.protect(['interrupt-test-secret'])
     journal = run_suite.ACTIVE_RUN = RunJournal(p.parent, ['ceval'], ['ceval'])
     role = dict(api_key_env='TEST_ONLY_KEY')
     run_suite.ACTIVE_CONFIG = dict(target=role, judge=role)
@@ -202,7 +437,7 @@ sys.exit(run_suite.cli())
                                 (signal.SIGTERM, 143, 'cleanup'), (signal.SIGINT, 130, 'cleanup')):
             with self.subTest(sig=sig), tempfile.TemporaryDirectory() as directory:
                 path = Path(directory)/'samples.jsonl'
-                with subprocess.Popen([sys.executable, '-c', program, str(path), disk], stderr=subprocess.PIPE, text=True,
+                with subprocess.Popen([sys.executable, '-c', program, str(path), disk], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                       env=dict(os.environ, PYTHONPATH=str(SCRIPTS))) as process:
                     try:
                         for _ in range(300):
@@ -211,7 +446,10 @@ sys.exit(run_suite.cli())
                             time.sleep(.01)
                         self.assertTrue(path.with_suffix('.started').exists())
                         process.send_signal(sig)
-                        _, errors = process.communicate(timeout=3)
+                        stdout, errors = process.communicate(timeout=3)
+                        for stream in (stdout, errors):
+                            self.assertIn('worker=[REDACTED]', stream)
+                            self.assertNotIn('interrupt-test-secret', stream)
                         self.assertEqual(process.returncode, code)
                     finally:
                         if process.poll() is None:

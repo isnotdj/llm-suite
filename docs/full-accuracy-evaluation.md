@@ -134,6 +134,8 @@ HalluQA 裁判运行中收到 Ctrl-C 或 SIGTERM 时，父进程先停止并回�
 在联网且能写入 NAS 的机器上操作。以下 `/mnt/nas` 是示例，请换成实际路径；如果评测机器不能联网，可在联网机器下载后复制到 NAS。
 
 ```bash
+# 从 vllm-suite 源码根目录开始
+export SUITE_ROOT="$PWD"
 export DATA_ROOT=/mnt/nas/vllm-suite/datasets
 mkdir -p "$DATA_ROOT"
 cd "$DATA_ROOT"
@@ -146,12 +148,17 @@ cd "$DATA_ROOT"
 [官方数据与下载说明](https://github.com/hkust-nlp/ceval/blob/main/README.md)。
 
 ```bash
-wget -O ceval-exam.zip https://huggingface.co/datasets/ceval/ceval-exam/resolve/3923b519fd180e689d0961bf3a032ece929742f3/ceval-exam.zip
-unzip ceval-exam.zip -d ceval-exam
+# 在联网的数据准备机执行，SUITE_ROOT 指向本项目源码目录。
+uvx --from huggingface_hub hf download ceval/ceval-exam --repo-type dataset --revision 617524a00b307ff6f9933702f724131fe12ca7ce --local-dir ceval-parquet
+uv run --no-project --with pyarrow python "$SUITE_ROOT/scripts/prepare_ceval.py" ceval-parquet ceval-exam
 ls ceval-exam/{dev,val,test}
 ```
 
 精度评分优先采用数据集发布方的官方协议和评分器，发布方未提供的部分按固定版本 OpenCompass 配置评测。每个子集的 `metrics.json` 记录实际评分协议、evaluator 类名及 OpenCompass 版本提交。汇总表标明 CMRC2018 使用官方 v5 EM/F1，LogiQA 中文当前使用套件的零样本生成与严格选项匹配。固定版本 OpenCompass 的 LogiQA 中文配置使用五样本困惑度（PPL）评测，两种结果应分别报告。
+
+fat 构建会从只读输入按清单复制并校验上述转换命令生成的 156 个 CSV（52 科的 dev、val、test）。即使用旧 fat 镜像增量构建，也会重新创建镜像内的 CEval 目录，使最终容器中的该目录仅包含清单中的文件。Docker 导出的 tar 包含父镜像层；若旧镜像曾打入需要排除的文件，请按 README 使用干净的 core 镜像重新打包。缺文件或文件内容发生变化会导致构建失败，日志会列出对应文件名。自定义 NAS 评测仍按配置加载输入。
+
+默认使用带答案的 test。设置 `execution.accuracy.options.ceval.split: val` 可评测所映射数据中的 1,346 道验证题。新版官方数据修订了一题的选项和另一题的标准答案。复现旧版验证集成绩时，还需将 `dataset_map` 中的 `ceval` 指向当时使用的 CSV 数据目录。转换脚本要求目标目录尚不存在；更新已有 NAS 时，先转换到新目录，核验后再切换映射。
 
 ### LogiQA 中文 v1
 

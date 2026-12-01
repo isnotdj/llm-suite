@@ -1,7 +1,9 @@
 #!/opt/venv/bin/python
 """Run the configured remote benchmarks and evaluations in one local UUID directory."""
 import argparse
+from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -9,13 +11,15 @@ import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory, TemporaryFile
+from threading import Thread
 
+from accuracy_output import SuiteInterrupted, interrupt_code
 from perf_bench_serve import canonical_option
 from uuid import uuid4
 
 import yaml
 
-from run_inputs import check_output, create_private_directory, require_local_output, write_console
+from run_inputs import check_output, create_private_directory, diagnostic, require_local_output, write_console
 from run_journal import atomic_json
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -52,17 +56,18 @@ def block(value, allowed, name):
 
 def role(value, judge=False):
     defaults = dict(temperature=0, timeout=60, max_tokens=1024 if judge else 2048)
-    fields = {'name', 'base_url', 'api_key', 'api_key_env', 'headers', 'headers_env', *defaults}
+    fields = {'name', 'base_url', 'api_key', 'api_key_env', 'headers', 'headers_env', 'opencompass', 'opencompass_generate', *defaults}
     if not judge:
         fields.add('tokenizer')
-    conf = defaults | block(value, fields, 'judge' if judge else 'model')
+    conf = block(value, fields, 'judge' if judge else 'model')
+    if 'opencompass' not in conf:
+        conf = defaults | conf
     for key in ('name', 'base_url', *(k for k in ('api_key_env', 'tokenizer') if k in conf)):
         if not isinstance(conf.get(key), str) or not conf[key].strip():
             raise ValueError(f'Missing or invalid model field {key}')
     from run_suite import api_key
     name = 'judge' if judge else 'model'
-    key = api_key(conf, name)
-    if 'api_key_env' in conf and key is None:
+    if 'opencompass' not in conf and api_key(conf, name) is None and 'api_key_env' in conf:
         raise ValueError(f'{name}.api_key_env refers to an unset environment variable')
     return conf
 
@@ -79,13 +84,13 @@ def performance(value, model):
     defaults = json.loads((PROJECT/'perf.example.json').read_text())
     profile_defaults = defaults.pop('profiles')
     defaults.pop('vllm_bench_serve')
-    conf = block(value, {*defaults, 'bench', 'profiles', 'stage', 'immutable_snapshots'}, 'perf')
+    conf = block(value, {*defaults, 'sample_workers', 'bench', 'profiles', 'stage', 'immutable_snapshots'}, 'perf')
     common = argv(conf.get('bench', []))
     stage = conf.get('stage', 'all')
     if stage not in STAGES:
         raise ValueError(f'Unknown perf stage {stage}')
-    if stage == 'single' and conf.keys() - {'stage', 'bench'}:
-        raise ValueError('single accepts only stage and bench')
+    if stage == 'single' and conf.keys() - {'stage', 'bench', 'sample_workers'}:
+        raise ValueError('single accepts only stage, bench and sample_workers')
     if stage != 'single':
         conf['slo'] = defaults['slo'] | block(conf.get('slo', {}), defaults['slo'], 'perf.slo')
         if 'profiles' not in conf:
@@ -146,6 +151,22 @@ def inspect_performance(payload):
         return reply
 
 
+def encode_accuracy(value, field='accuracy', ancestors=()):
+    """Use the worker's JSON format and locate invalid YAML values on failure."""
+    try:
+        return json.dumps(value, allow_nan=False)
+    except (ValueError, TypeError):
+        if id(value) not in ancestors:
+            parents = (*ancestors, id(value))
+            if isinstance(value, dict):
+                for key, child in value.items():
+                    encode_accuracy(child, f'{field}.{key}', parents)
+            elif isinstance(value, list):
+                for index, child in enumerate(value):
+                    encode_accuracy(child, f'{field}[{index}]', parents)
+        raise ValueError(f'{field} requires a JSON-compatible value (quote date strings)') from None
+
+
 def accuracy(value, model, config_dir, *, before_perf=False):
     from run_suite import accuracy_headers, input_plan, path_failure, validated_accuracy
     defaults = dict(datasets=['ceval'], concurrency=1, judge_concurrency=1, continue_on_error=True,
@@ -158,16 +179,21 @@ def accuracy(value, model, config_dir, *, before_perf=False):
     elif isinstance(conf['datasets'], list) and set(conf['datasets']) & {'finsafetybench', 'halluqa', 'followbench'}:
         raise ValueError('Selected dataset requires execution.accuracy.judge')
     def api(item):
-        result = {k:v for k,v in item.items() if k not in ('name','tokenizer')}
-        if 'api_key' not in result:
+        result = {k:v for k,v in item.items() if k != 'name' and (k != 'tokenizer' or 'opencompass' in item)}
+        if 'api_key' not in result and 'opencompass' not in item:
             result.setdefault('api_key_env', 'OPENAI_API_KEY')
         return dict(result, model=item['name'])
+    for label, item in (('model', model), ('execution.accuracy.judge', conf.get('judge', {}))):
+        for key in ('opencompass', 'opencompass_generate'):
+            if key in item:
+                encode_accuracy(item[key], f'{label}.{key}')
     payload, option_errors = validated_accuracy(dict(conf, target=api(model), judge=api(conf.get('judge', model))))
     conf['options'] = payload['options']
     if 'followbench' not in payload:
         conf.pop('followbench', None)
     for key in ('target', 'judge'):
-        accuracy_headers(payload[key])
+        if 'opencompass' not in payload[key]:
+            accuracy_headers(payload[key])
     plan = input_plan(payload, mapping, option_errors)
     if not conf['continue_on_error']:
         for entry in plan.values():
@@ -210,23 +236,101 @@ def redact(conf, public_flags=()):
     return safe
 
 
-def invoke(command, env):
-    proc = subprocess.Popen(command, env=env)
+class RunInterrupts:
+    """Deliver the first stop signal once, after any in-progress worker launch."""
+
+    def __init__(self):
+        self.first = None
+        self.launching = False
+
+    def handle(self, signum, frame):
+        if self.first is None:
+            self.first = SuiteInterrupted('SIGTERM') if signum == signal.SIGTERM else KeyboardInterrupt()
+            if not self.launching:
+                raise self.first
+
+    @contextmanager
+    def preserve(self):
+        """Cleanup can replace or suppress the exception raised by the signal handler."""
+        try:
+            yield
+        except BaseException as error:
+            if self.first is None or error is self.first:
+                raise
+            self.first.add_note(f'Error during interrupt cleanup: {error}')
+        if self.first is not None:
+            raise self.first
+
+    @contextmanager
+    def launch(self):
+        self.launching = True
+        try:
+            yield
+        finally:
+            self.launching = False
+            if self.first is not None:
+                raise self.first
+
+
+def invoke(command, env, *, launch=nullcontext):
+    proc = None
     try:
+        # Keep the process handle before acting on a signal received inside Popen.
+        with launch():
+            proc = subprocess.Popen(command, env=env)
         return proc.wait()
     except KeyboardInterrupt:
-        proc.terminate()
-        proc.wait()
+        if proc is not None:
+            proc.terminate()
+            proc.wait()
         raise
 
 
-def execute(args):
+@contextmanager
+def root_summary(path, state, interrupts):
+    def stop(status):
+        state['overall_status'] = status
+        for phase, current in state['phases'].items():
+            if current == 'running':
+                state['phases'][phase] = status
+        atomic_json(path, state)
+
+    def terminal_published():
+        try:
+            published = json.loads(path.read_bytes())
+        except FileNotFoundError:
+            return False
+        return published['overall_status'] != 'running'
+
+    try:
+        try:
+            with interrupts.preserve():
+                atomic_json(path, state)
+                yield
+        except BaseException as exc:
+            if not isinstance(exc, KeyboardInterrupt):
+                stop('failed')
+            raise
+        atomic_json(path, state)
+    except KeyboardInterrupt as interruption:
+        # The signal may have arrived on either side of the final atomic replace.
+        try:
+            if not terminal_published():
+                stop('interrupted')
+        except Exception as error:
+            interruption.add_note(f'Could not finalize {path}: {error}')
+        raise
+
+
+def execute(args, *, run_phase=None, interrupts=None):
     from run_suite import api_key, archived_accuracy, validate_config
+    if interrupts is None:
+        interrupts = RunInterrupts()
+    if run_phase is None:
+        run_phase = invoke
     source = args.config.resolve(strict=True)
     cfg = block(yaml.load(source.read_text(), Loader=ConfigLoader), ('model','execution'), 'config')
     model = role(cfg.get('model'))
-    # Apply the same endpoint and generation checks even for perf-only runs.
-    validate_config(dict(target=model, judge=model))
     tasks = block(cfg.get('execution'), ('perf','accuracy'), 'execution')
     if not tasks:
         raise ValueError('Enable execution.perf or execution.accuracy')
@@ -236,6 +340,10 @@ def execute(args):
     public_flags = set()
     protected = []
     if 'perf' in tasks:
+        shared = {k: v for k, v in model.items() if k not in ('opencompass', 'opencompass_generate')}
+        if api_key(shared, 'model') is None and 'api_key_env' in shared:
+            raise ValueError('model.api_key_env refers to an unset environment variable')
+        validate_config(dict(target=shared, judge=shared))
         effective['execution']['perf'], payloads['perf'] = performance(tasks['perf'], model)
         inspected = inspect_performance(payloads['perf'])
         inputs.extend(inspected['inputs'])
@@ -243,33 +351,35 @@ def execute(args):
     if 'accuracy' in tasks:
         conf, payloads['accuracy'], plan = accuracy(tasks['accuracy'], model, source.parent, before_perf='perf' in tasks)
         effective['execution']['accuracy'] = conf
+        from compass_model import tokenizer_inputs
         inputs.append(conf['dataset_map'])
         protected = [path for item in plan.values() for path in item['protected']]
+        protected.extend(tokenizer_inputs(payloads['accuracy']))
     root = args.output.resolve()/str(uuid4())
+    if 'accuracy' in payloads:
+        snapshot = root/'dataset-map.json'
+        payloads['accuracy']['dataset_map'] = str(snapshot)
+        accuracy_json = encode_accuracy(payloads['accuracy'])
     require_local_output(root)
     check_output(root, inputs, protected=protected)
     if 'accuracy' in payloads:
         create_private_directory(root, parents=True)
     else:
         root.mkdir(parents=True, mode=0o700)
-    write_console(sys.stdout, f'Run directory: {root}\n')
     state = dict(run_id=root.name, overall_status='running', phases=dict.fromkeys(payloads, 'not_started'))
-    def save():
-        atomic_json(root/'summary.json', state)
-    save()
-    try:
+    summary_path = root/'summary.json'
+    with root_summary(summary_path, state, interrupts):
+        write_console(sys.stdout, f'Run directory: {root}\n')
         if 'accuracy' in payloads:
-            snapshot = root/'dataset-map.json'
             atomic_json(snapshot, dict(version=1, root='/', datasets={
                 item['key']: item['path'] for item in plan.values() if 'path' in item}))
             atomic_json(root/'accuracy-input-plan.json', plan)
-            payloads['accuracy']['dataset_map'] = str(snapshot)
             effective['execution']['accuracy'] = archived_accuracy(effective['execution']['accuracy'], plan, snapshot)
         (root/'effective-config.yaml').write_text(yaml.safe_dump(redact(effective, public_flags), sort_keys=False, allow_unicode=True))
         with TemporaryDirectory() as tmp:
             for name, data in payloads.items():
                 path = Path(tmp)/(name+'.json')
-                path.write_text(json.dumps(data, allow_nan=name != 'accuracy'))
+                path.write_text(accuracy_json if name == 'accuracy' else json.dumps(data))
                 cmd = ['perf-suite' if name=='perf' else 'eval-suite','--config',str(path),
                        '--output',str(root.parent),'--group-id',root.name]
                 env = os.environ.copy()
@@ -284,10 +394,9 @@ def execute(args):
                         env['OPENAI_API_KEY'] = key
                 else:
                     cmd += ['--input-plan', str(root/'accuracy-input-plan.json')]
-                    env['OPENAI_API_KEY'] = env.get('OPENAI_API_KEY') or 'unused'
                 state['phases'][name] = 'running'
-                save()
-                code = invoke(cmd, env)
+                atomic_json(summary_path, state)
+                code = run_phase(cmd, env)
                 status = 'complete' if code == 0 else 'interrupted' if code in (130,143,-2,-15) else 'failed'
                 state['phases'][name] = status
                 if code:
@@ -295,28 +404,38 @@ def execute(args):
                     return code if code > 0 else 128-code
         state['overall_status'] = 'complete'
         return 0
-    finally:
-        if state['overall_status'] == 'running':
-            status = 'interrupted' if isinstance(sys.exc_info()[1], KeyboardInterrupt) else 'failed'
-            state['overall_status'] = status
-            for phase in payloads:
-                if state['phases'][phase] == 'running':
-                    state['phases'][phase] = status
-        save()
 
 
-def main():
+def main(*, exit_on_interrupt=False):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path, default=Path('.vllm.conf'))
     parser.add_argument('--output', type=Path, default=Path('/tmp/vllm-suite'))
     args = parser.parse_args()
-    def stop(signum, frame):
-        raise KeyboardInterrupt
-    signal.signal(signal.SIGTERM, stop)
+    interrupts = RunInterrupts()
     try:
-        return execute(args)
-    except KeyboardInterrupt:
-        return 130
+        with ExitStack() as handlers:
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                if sig == signal.SIGINT and signal.getsignal(sig) == signal.SIG_IGN:
+                    continue
+                previous = signal.signal(sig, interrupts.handle)
+                handlers.callback(signal.signal, sig, previous)
+            try:
+                with interrupts.preserve():
+                    return execute(args, interrupts=interrupts, run_phase=partial(invoke, launch=interrupts.launch))
+            except KeyboardInterrupt as exc:
+                code = interrupt_code(exc)
+                try:
+                    notes = getattr(exc, '__notes__', ())
+                    if notes:
+                        writer = Thread(target=diagnostic, args=('\n'.join(notes),), daemon=True)
+                        writer.start()
+                        writer.join(timeout=1.0)
+                finally:
+                    if exit_on_interrupt:
+                        # Resource cleanup is complete. Interpreter shutdown could
+                        # otherwise flush a blocked stream again or wait on its lock.
+                        os._exit(code)
+                return code
     except yaml.YAMLError as exc:
         mark = getattr(exc, 'problem_mark', None)
         position = f' at line {mark.line + 1}, column {mark.column + 1}' if mark else ''
@@ -328,4 +447,4 @@ def main():
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    sys.exit(main(exit_on_interrupt=True))

@@ -105,7 +105,7 @@ def ordered_records(stream, offsets):
 def write_records(path, function, items, concurrency, expected, *, skip_errors=(),
                   progress_label=None, progress_stream=None):
     from tqdm import tqdm
-    from run_inputs import ProgressStream
+    from run_inputs import ProgressStream, diagnostic
 
     partial = path.with_suffix('.partial.jsonl')
     temporary = path.with_suffix('.ordered.tmp')
@@ -193,7 +193,7 @@ def write_records(path, function, items, concurrency, expected, *, skip_errors=(
         except OSError as exc:
             if not interrupted:
                 raise
-            print(f'Could not clean up {temporary}: {exc}', file=sys.stderr, flush=True)
+            diagnostic(f'Could not clean up {temporary}: {exc}')
 
 
 def records(path):

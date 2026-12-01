@@ -5,9 +5,11 @@ from contextlib import redirect_stderr
 from io import StringIO
 from pathlib import Path
 import sys
+import signal
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'scripts'))
 import run_unified as suite
@@ -16,6 +18,187 @@ from perf_bench_serve import connection_argv
 
 class UnifiedTests(unittest.TestCase):
     model = {'name':'default', 'base_url':'http://localhost:8000/v1'}
+
+    def test_interrupt_exit_code_after_worker_cleanup(self):
+        worker = """import os, signal, sys, time
+from pathlib import Path
+def stop(signum, frame):
+    # Deliver the other signal while the parent waits for cleanup.
+    first = int(os.environ['PARENT_SIGNAL'])
+    second = signal.SIGINT if first == signal.SIGTERM else signal.SIGTERM
+    os.kill(os.getppid(), second)
+    time.sleep(0.1)
+    if os.getppid() != parent:
+        sys.exit(2)
+    Path(os.environ['CLEANUP_MARKER']).touch()
+    sys.exit(0)
+signal.signal(signal.SIGTERM, stop)
+parent = os.getppid()
+os.kill(parent, int(os.environ['PARENT_SIGNAL']))
+signal.pause()
+"""
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(sig=sig), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                data = root/'data'
+                data.mkdir()
+                mapping = root/'map.json'
+                mapping.write_text(json.dumps(dict(version=1, datasets=dict(ceval=str(data)))))
+                config = root/'conf'
+                config.write_text(json.dumps(dict(model=self.model, execution=dict(
+                    accuracy=dict(dataset_map=str(mapping), datasets=['ceval'])))))
+                command = root/'eval-suite'
+                command.write_text(f'#!{sys.executable}\n' + worker)
+                command.chmod(0o755)
+                marker = root/'cleaned'
+                env = dict(os.environ, PATH=str(root) + os.pathsep + os.environ['PATH'],
+                           CLEANUP_MARKER=str(marker), PARENT_SIGNAL=str(int(sig)))
+                proc = subprocess.run([sys.executable, suite.__file__, '--config', str(config),
+                                       '--output', str(root/'out')], env=env, capture_output=True, timeout=10)
+                self.assertEqual(proc.returncode, 128 + sig, proc.stderr)
+                self.assertTrue(marker.exists())
+                summary, = (root/'out').glob('*/summary.json')
+                report = json.loads(summary.read_bytes())
+                self.assertEqual(report['overall_status'], 'interrupted')
+                self.assertEqual(report['phases'], {'accuracy': 'interrupted'})
+
+    def test_stop_during_worker_launch_reaps_the_returned_process(self):
+        interrupts = suite.RunInterrupts()
+        worker = Mock()
+        def start(*args, **kwargs):
+            interrupts.handle(signal.SIGTERM, None)
+            interrupts.handle(signal.SIGINT, None)
+            return worker
+
+        with patch.object(suite.subprocess, 'Popen', start), self.assertRaises(suite.SuiteInterrupted):
+            suite.invoke(['eval-suite'], {}, launch=interrupts.launch)
+        self.assertEqual(worker.method_calls, [call.terminate(), call.wait()])
+
+    def test_signal_during_root_summary_publication(self):
+        program = """
+import json, signal, sys
+from pathlib import Path
+from unittest.mock import Mock, call, patch
+import run_unified
+boundary, timing, result = sys.argv[1:4]
+del sys.argv[1:4]
+replace = Path.replace
+def publish(source, target):
+    hit = target.name == 'summary.json' and json.loads(source.read_bytes())['overall_status'] == boundary
+    if hit and timing == 'before':
+        signal.raise_signal(signal.SIGTERM)
+    saved = replace(source, target)
+    if hit and timing == 'after':
+        signal.raise_signal(signal.SIGTERM)
+    return saved
+with patch.object(Path, 'replace', publish), patch.object(run_unified, 'invoke', return_value=int(result)):
+    sys.exit(run_unified.main())
+"""
+        for boundary, result in [('running', 0), ('complete', 0), ('failed', 1)]:
+            for timing in ('before', 'after'):
+                with self.subTest(boundary=boundary, timing=timing), TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    data = root/'data'
+                    data.mkdir()
+                    mapping = root/'map.json'
+                    mapping.write_text(json.dumps(dict(version=1, datasets=dict(ceval=str(data)))))
+                    config = root/'conf'
+                    config.write_text(json.dumps(dict(model=self.model, execution=dict(
+                        accuracy=dict(dataset_map=str(mapping))))))
+                    proc = subprocess.run([sys.executable, '-c', program, boundary, timing, str(result),
+                                           '--config', str(config), '--output', str(root/'out')],
+                                          cwd=Path(suite.__file__).parent, capture_output=True, timeout=10)
+                    self.assertEqual(proc.returncode, 143, proc.stderr)
+                    summary, = (root/'out').glob('*/summary.json')
+                    report = json.loads(summary.read_bytes())
+                    committed = boundary != 'running' and timing == 'after'
+                    self.assertEqual(report['overall_status'], boundary if committed else 'interrupted')
+                    self.assertEqual(report['phases']['accuracy'], 'not_started' if boundary == 'running' else boundary)
+
+    def test_summary_io_error_preserves_first_signal(self):
+        import errno
+        from contextlib import ExitStack
+
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            for operation in ('read', 'write'):
+                with self.subTest(sig=sig, operation=operation), TemporaryDirectory() as tmp:
+                    path = Path(tmp)/'summary.json'
+                    state = dict(overall_status='running', phases={'accuracy': 'running'})
+                    failure = (PermissionError(errno.EACCES, 'Permission denied') if operation == 'read'
+                               else OSError(errno.ENOSPC, 'No space left on device'))
+
+                    def execute(*args, **kwargs):
+                        with ExitStack() as faults:
+                            with suite.root_summary(path, state, kwargs['interrupts']):
+                                method = 'read_bytes' if operation == 'read' else 'replace'
+                                faults.enter_context(patch.object(Path, method, side_effect=failure))
+                                signal.raise_signal(sig)
+
+                    errors = StringIO()
+                    with patch.object(sys, 'argv', ['vllm-suite']), patch.object(suite, 'execute', execute), redirect_stderr(errors):
+                        self.assertEqual(suite.main(), 128 + sig)
+                    self.assertIn(str(path), errors.getvalue())
+                    self.assertIn(failure.strerror, errors.getvalue())
+                    self.assertEqual(json.loads(path.read_bytes())['overall_status'], 'running')
+
+    def test_interrupt_with_cleanup_error_and_stalled_diagnostics(self):
+        program = """
+import errno, signal, sys, tempfile
+from pathlib import Path
+from unittest.mock import patch
+import run_unified
+original_cleanup = tempfile.TemporaryDirectory.cleanup
+original_replace = Path.replace
+fault, signum = sys.argv[1:3]
+del sys.argv[1:3]
+def cleanup(tmp):
+    original_cleanup(tmp)
+    if fault == 'cleanup':
+        raise OSError(errno.EIO, 'fixture temporary directory cleanup error')
+def replace(source, target):
+    if fault == 'summary' and target.name == 'summary.json' and b'"overall_status": "interrupted"' in source.read_bytes():
+        raise OSError(errno.ENOSPC, 'fixture disk full')
+    return original_replace(source, target)
+def stop(*args, **kwargs):
+    signal.raise_signal(int(signum))
+with patch.object(tempfile.TemporaryDirectory, 'cleanup', cleanup), patch.object(Path, 'replace', replace), patch.object(run_unified, 'invoke', stop):
+    sys.exit(run_unified.main(exit_on_interrupt=True))
+"""
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            for fault, blocked in [('cleanup', False), ('cleanup', True), ('summary', True)]:
+                with self.subTest(sig=sig, fault=fault, blocked=blocked), TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    data = root/'data'
+                    data.mkdir()
+                    mapping = root/'map.json'
+                    mapping.write_text(json.dumps(dict(version=1, datasets=dict(ceval=str(data)))))
+                    config = root/'conf'
+                    config.write_text(json.dumps(dict(model=self.model, execution=dict(
+                        accuracy=dict(dataset_map=str(mapping))))))
+                    reader, writer = os.pipe()
+                    try:
+                        if blocked:
+                            os.set_blocking(writer, False)
+                            for chunk in (b'x'*4096, b'x'):
+                                with self.assertRaises(BlockingIOError):
+                                    while True:
+                                        os.write(writer, chunk)
+                            os.set_blocking(writer, True)
+                        proc = subprocess.run([sys.executable, '-c', program, fault, str(int(sig)),
+                                               '--config', str(config), '--output', str(root/'out')],
+                                              cwd=Path(suite.__file__).parent, stdout=subprocess.DEVNULL,
+                                              stderr=writer if blocked else subprocess.PIPE, timeout=4)
+                    finally:
+                        os.close(reader)
+                        os.close(writer)
+                    self.assertEqual(proc.returncode, 128 + sig, proc.stderr)
+                    if not blocked:
+                        self.assertIn(b'fixture temporary directory cleanup error', proc.stderr)
+                    summary, = (root/'out').glob('*/summary.json')
+                    report = json.loads(summary.read_bytes())
+                    expected = 'running' if fault == 'summary' else 'interrupted'
+                    self.assertEqual(report['overall_status'], expected)
+                    self.assertEqual(report['phases']['accuracy'], expected)
 
     def test_invalid_credentials_stop_both_entries_before_dispatch(self):
         import run_suite as worker
@@ -53,6 +236,27 @@ class UnifiedTests(unittest.TestCase):
                         client.assert_not_called()
                         self.assertFalse(output.exists())
                         self.assertNotIn('synthetic-key-body', str(error.exception))
+
+    def test_perf_only_dispatch_is_independent_of_native_accuracy_options(self):
+        received = []
+        def invoke(cmd, env):
+            data = json.loads(Path(cmd[cmd.index('--config') + 1]).read_text())
+            received.append((data, env['OPENAI_API_KEY']))
+            return 0
+
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, PERF_KEY='perf-only-key'):
+            root = Path(tmp)
+            path = root/'config'
+            model = dict(self.model, api_key_env='PERF_KEY', headers={'X-Tenant':'team-a'})
+            for extra in ({}, {'opencompass': {'type':'MissingAccuracyClass', 'key':'ENV'}}):
+                path.write_text(json.dumps(dict(model=dict(model, **extra),
+                                                execution=dict(perf=dict(stage='single')))))
+                with patch.object(suite, 'inspect_performance', return_value=dict(inputs=[], public_flags=[])), patch.object(
+                        suite, 'invoke', side_effect=invoke), patch('run_suite.specification', side_effect=AssertionError):
+                    self.assertEqual(suite.execute(argparse.Namespace(config=path, output=root/'out')), 0)
+        self.assertEqual(received[0], received[1])
+        self.assertEqual(received[0][0]['model_headers'], model['headers'])
+        self.assertEqual(received[0][1], 'perf-only-key')
 
     def test_native_preflight_locates_worker_through_installed_cli_symlink(self):
         worker = Path(suite.__file__).resolve().with_name('perf_bench_serve.py')

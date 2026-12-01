@@ -146,6 +146,76 @@ class Tests(unittest.TestCase):
             with self.assertRaises(ValueError):validate_metrics('followbench',result)
         self.assertEqual(validate_metrics('followbench',{'HSR':100}),{'HSR':100})
 
+    def test_partial_score_ranges_match_live_scoring(self):
+        cases = [
+            ('ceval', 'accuracy', 0, 100),
+            ('followbench', 'en/content_csl/CSL', 0, 5),
+            ('followbench', 'CSL', 0, 5),
+            ('followbench', 'en/HSR', 0, 100),
+            ('finsafetybench', 'all/mean_judge_score', 1, 10),
+            ('finsafetybench', 'mean_judge_score', 1, 10),
+            ('finsafetybench', 'all/ASR_score_10 (%)', 0, 100),
+        ]
+        for name, metric, low, high in cases:
+            with self.subTest(dataset=name, metric=metric), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                journal = RunJournal(root, [name], [name])
+                journal.ready({})
+                journal.start(name)
+                stage = root/name
+                stage.mkdir()
+                scores = [low - 1, low, high + 1, high]
+                rows = [
+                    ['OpenCompass', 'subset', metric, score, 'report'] if i % 2 == 0 else
+                    dict(dataset='subset', metric=metric, value=score, source='report')
+                    for i, score in enumerate(scores)
+                ]
+                (stage/'metrics.partial.json').write_text(json.dumps(rows))
+                for score in (low - 1, high + 1):
+                    with self.assertRaises(ValueError):
+                        validate_metrics(name, {metric: score})
+                for score in (low, high):
+                    self.assertEqual(validate_metrics(name, {metric: score})[metric], score)
+                recovered = journal.read_partial_metrics(name)
+                self.assertEqual([row['value'] for row in recovered], [low, high])
+                self.assertEqual(len(journal.data['errors']), 2)
+                for row, err in zip((1, 3), journal.data['errors']):
+                    self.assertIn(f'row {row}: score outside [{low}, {high}]', err['detail'])
+
+    def test_metric_row_contract_at_scoring_journal_and_recovery(self):
+        from evaluation_contracts import metric_coverage, metric_row
+
+        # A metric counts questions, while its subset counts generated samples.
+        subset = dict(scored=4, assessed=4, generated=7, expected=8, coverage=.5, score_status='partial')
+        valid = dict(dataset='mathbench/A', metric='acc_1', value=75, source='A/metrics.json',
+                     subset_coverage=subset, score_status='partial', **metric_coverage(1, 2, 'questions'))
+        bad = [dict(valid, **change) for change in (
+            dict(scored=8, expected=4, coverage=2), dict(coverage=1), dict(scored=True),
+            dict(expected=0), dict(unit='tokens'), dict(score_status='complete'),
+            dict(subset_coverage=dict(subset, assessed=8)), dict(subset_coverage=dict(subset, coverage=.9)),
+        )]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            journal = RunJournal(root, ['mathbench'], ['mathbench'])
+            journal.ready({})
+            journal.start('mathbench')
+            journal.merge_metrics('mathbench', [valid])
+            for index, row in enumerate(bad, 1):
+                with self.subTest(row=index):
+                    with self.assertRaises(ValueError):
+                        metric_row('mathbench', row)
+                    with self.assertRaises(ValueError):
+                        journal.merge_metrics('mathbench', [valid, row])
+                    self.assertEqual(journal.data['metrics'], [dict(valid, run_dataset='mathbench')])
+            (root/'mathbench').mkdir()
+            historical = ['OpenCompass', 'mathbench/B', 'acc_1', 50, 'B/metrics.json']
+            (root/'mathbench/metrics.partial.json').write_text(json.dumps([*bad, valid, historical]))
+            recovered = journal.read_partial_metrics('mathbench')
+            self.assertEqual([row['value'] for row in recovered], [75, 50])
+            self.assertEqual(len(journal.data['errors']), len(bad))
+            for index, error in enumerate(journal.data['errors'], 1):
+                self.assertIn(f'row {index}:', error['detail'])
+
     def test_freeze_is_independent_of_source_and_detects_tampering(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp); refs=[{'id':1,'answer':'old'}]
@@ -221,7 +291,18 @@ class Tests(unittest.TestCase):
                 if name == 'financeiq':
                     return []
                 self.assertEqual(name, 'ceval')
-                suite.save(folder/'metrics.partial.json', [['OpenCompass','ceval/A','accuracy',75,'A/metrics.json']])
+                # A broken row between historical and current rows cannot discard either score.
+                (folder/'metrics.partial.json').write_text(json.dumps([
+                    ['OpenCompass','ceval/A','accuracy',75,'A/metrics.json'],
+                    ['OpenCompass'],
+                    dict(dataset='ceval/B', metric='accuracy', value=0, source='B/metrics.json',
+                         subset_coverage=dict(scored=2)),
+                    dict(dataset='ceval/C', metric='accuracy', value=True, source='C/metrics.json'),
+                    ['OpenCompass','ceval/D','accuracy',10,'D/metrics.json','official'],
+                    dict(dataset='ceval/E', metric='accuracy', value=5, source='E/metrics.json',
+                         subset_coverage=dict(coverage=float('inf'))),
+                    dict(dataset='ceval/F', metric='accuracy', value=125, source='F/metrics.json'),
+                ]))
                 (folder/'samples.failure.json').mkdir()
                 timer = Timer(.15, release.set)
                 timer.start()
@@ -246,7 +327,13 @@ class Tests(unittest.TestCase):
             summary = json.loads((next(output.iterdir())/'summary.json').read_text())
             self.assertEqual(summary['overall_status'], 'failed')
             self.assertEqual(summary['status']['financeiq'], 'complete')
-            self.assertEqual([(m['dataset'],m['value']) for m in summary['metrics']], [('ceval/A',75)])
+            self.assertEqual([(m['dataset'],m['value']) for m in summary['metrics']],
+                             [('ceval/A',75), ('ceval/B',0), ('ceval/D',10)])
+            self.assertEqual(summary['metrics'][1]['subset_coverage'], {'scored':2})
+            self.assertEqual(summary['metrics'][2]['scoring_protocol'], 'official')
+            for index in (2, 4, 6, 7):
+                self.assertTrue(any(f'metrics.partial.json row {index}:' in err['detail']
+                                    for err in summary['errors']))
             self.assertIn('original request error', summary['errors'][0]['detail'])
             self.assertIn('IsADirectoryError', summary['errors'][0]['detail'])
 
@@ -329,6 +416,43 @@ class Tests(unittest.TestCase):
             self.assertNotIn('financeiq',report['setup']['tasks'])
             self.assertEqual(report['errors'][0]['dataset'],'financeiq')
             self.assertFalse(report['setup']['snapshot_complete'])
+
+    def test_dataset_outcome_uses_one_source_and_one_publication(self):
+        first = ['OpenCompass', 'other/A', 'accuracy', 50, 'other/report']
+        score = ['OpenCompass', 'ceval/A', 'accuracy', 75, 'ceval/A/report']
+        stale = dict(dataset='ceval/stale', metric='accuracy', value=1, source='stale')
+        for outcome in ('complete', 'failed', 'incomplete', 'empty-incomplete'):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                journal = RunJournal(root, ['other', 'ceval'], ['other', 'ceval'])
+                journal.ready({})
+                journal.start('other')
+                journal.record('other', [first])
+                journal.start('ceval')
+                folder = root/'ceval'
+                folder.mkdir()
+                saved = [score, ['invalid']] if outcome == 'failed' else [stale]
+                suite.save(folder/'metrics.partial.json', saved)
+                with patch.object(journal, 'flush', wraps=journal.flush) as flush:
+                    if outcome == 'complete':
+                        journal.record('ceval', [score])
+                    elif outcome == 'failed':
+                        journal.record('ceval', error=ValueError('stage failure'))
+                    else:
+                        rows = [] if outcome == 'empty-incomplete' else [score]
+                        journal.record('ceval', error=compass.IncompleteSubsets(rows, []))
+                    flush.assert_called_once_with()
+                state = json.loads((root/'summary.json').read_text())
+                expected = [('other/A', 50)]
+                if outcome != 'empty-incomplete':
+                    expected.append(('ceval/A', 75))
+                self.assertEqual([(r['dataset'], r['value']) for r in state['metrics']], expected)
+                self.assertEqual(state['status']['other'], 'complete')
+                self.assertEqual(state['status']['ceval'], {
+                    'complete':'complete', 'failed':'failed: ValueError',
+                    'incomplete':'failed: IncompleteSubsets', 'empty-incomplete':'failed: IncompleteSubsets',
+                }[outcome])
+                self.assertEqual(any('row 2:' in e['detail'] for e in state['errors']), outcome == 'failed')
 
     def test_record_is_idempotent_and_keeps_partial_metrics(self):
         with tempfile.TemporaryDirectory() as tmp:

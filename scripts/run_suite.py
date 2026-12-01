@@ -7,6 +7,7 @@ import json
 import os
 from uuid import UUID
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import re
 import subprocess
 import sys
@@ -23,24 +24,17 @@ from dataset_mapping import read_entries, resolve
 from halluqa_eval import PARTIAL_EXIT, judge_request, request
 from run_journal import JournalWriteError, atomic_json
 from run_inputs import diagnostic
+from accuracy_output import accuracy_output, SuiteInterrupted, interrupt_code
 
 SCRIPTS = Path(__file__).resolve().parent
 ACTIVE_RUN = None
 ACTIVE_CONFIG = {}
 
 
-class SuiteInterrupted(KeyboardInterrupt):
-    pass
-
-
-def terminate_handler(signum, frame):
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    raise SuiteInterrupted('SIGTERM')
-
-
 save = atomic_json
 
 
+from compass_model import CompassModel, NativeRole, halluqa_protocol, longbench_protocol, model_identity, public_model_name, public_options, specification, tokenizer_inputs
 from compass_runner import JUDGE_PROTOCOLS, SUPPORTED, selected as selected_stages
 STAGE_ORDER = SUPPORTED
 
@@ -64,7 +58,7 @@ def api_key(config, role=None):
     return validated_api_key(key, field)
 
 
-def accuracy_headers(config, *, resolve_values=True):
+def accuracy_headers(config, *, resolve_values=True, overridden=()):
     headers = {}
     seen = set()
     for field in ('headers', 'headers_env'):
@@ -76,6 +70,8 @@ def accuracy_headers(config, *, resolve_values=True):
             if name.lower() in seen:
                 raise ValueError(f'Duplicate HTTP header name: {name}')
             seen.add(name.lower())
+            if name.lower() in overridden:
+                continue
             if field == 'headers_env':
                 if not isinstance(value, str) or not re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*', value):
                     raise ValueError(f'{name} requires an environment variable name')
@@ -91,6 +87,12 @@ def accuracy_headers(config, *, resolve_values=True):
 
 def public_role(item):
     safe = dict(item)
+    for field in ('model', 'name'):
+        if field in safe:
+            safe[field] = public_model_name(item, item[field])
+    for key in ('opencompass', 'opencompass_generate'):
+        if key in safe:
+            safe[key] = public_options(safe[key])
     if 'api_key' in safe:
         safe['api_key'] = REDACTED_VALUE
     if 'headers' in safe:
@@ -105,8 +107,17 @@ def validate_config(config):
             raise ValueError(f'{key} must be a positive integer')
     for role in ('target', 'judge'):
         item = config[role]
-        api_key(item, role)
-        accuracy_headers(item, resolve_values=False)
+        require_original_value(item.get('model', item.get('name')), f'{role}.model')
+        if 'opencompass' in item:
+            try:
+                specification(item)
+            except (ValueError, TypeError) as exc:
+                raise type(exc)(f'{role}.opencompass: {exc}') from None
+        elif 'opencompass_generate' in item:
+            raise ValueError('opencompass_generate requires opencompass.type')
+        else:
+            api_key(item, role)
+            accuracy_headers(item, resolve_values=False)
         parse_base_url(item['base_url'], f'{role}.base_url')
         for key, default in [('timeout',60),('max_tokens',2048)]:
             value = item.get(key,default)
@@ -126,6 +137,9 @@ def validate_config(config):
 def validated_accuracy(config):
     """Only validated options enter worker payloads and shared run artifacts."""
     from compass_runner import DatasetOptionError, validate_options
+    config = dict(config)
+    for name in ('target', 'judge'):
+        config[name] = NativeRole.prepare(config[name])
     validate_config(config)
     selected = selected_stages(config)
     options = config.get('options', {})
@@ -134,6 +148,11 @@ def validated_accuracy(config):
     for name in dict.fromkeys([*selected, *options, 'followbench']):
         item = options.get(name, {})
         try:
+            if name == 'halluqa' and name in selected and 'opencompass' in config['judge']:
+                try:
+                    specification(config['judge'], halluqa=True)
+                except (TypeError, ValueError) as exc:
+                    raise DatasetOptionError(name, 'judge.opencompass', str(exc)) from exc
             if name == 'followbench':
                 follow = config.get('followbench', {})
                 clean.pop('followbench', None)
@@ -199,28 +218,46 @@ def path_failure(error):
     return kind(error['detail'])
 
 
-def failure_details(exc, config, *, traceback_detail=True):
-    detail = ''.join(traceback.format_exception(type(exc), exc, exc.__traceback__)) if traceback_detail else str(exc)
+def diagnostic_secrets(config):
     secrets = []
     for role in ('target', 'judge'):
-        item = config[role]
+        item = config.get(role, {})
+        bound = isinstance(item, NativeRole) and bool(item.bindings)
+        if bound:
+            secrets.extend(item.secrets)
+        else:
+            for key in ('opencompass', 'opencompass_generate'):
+                public_options(item.get(key, {}), secrets)
         secrets.append(item.get('api_key'))
         if isinstance(item.get('headers'), dict):
             secrets.extend(item['headers'].values())
         variables = [item.get('api_key_env', 'OPENAI_API_KEY')]
+        if 'opencompass' in item and not bound:
+            # Also cover startup errors before a binding is available.
+            variables.append('OPENAI_API_KEY')
         if isinstance(item.get('headers_env'), dict):
             variables.extend(item['headers_env'].values())
         for variable in variables:
             secret = os.environ.get(variable) if isinstance(variable, str) and '\0' not in variable else None
             secrets.append(secret)
-    for secret in sorted((v for v in secrets if isinstance(v, str) and v), key=len, reverse=True):
+            if variable == 'OPENAI_API_KEY' and secret:
+                secrets.extend(secret.split(','))
+    return {v for v in secrets if isinstance(v, str) and v}
+
+
+def failure_details(exc, config, *, traceback_detail=True):
+    detail = ''.join(traceback.format_exception(type(exc), exc, exc.__traceback__)) if traceback_detail else str(exc)
+    from accuracy_output import secret_spellings
+    for secret in secret_spellings(diagnostic_secrets(config)):
         detail = detail.replace(secret, '[REDACTED]')
     return detail.encode("utf-8", errors="backslashreplace").decode("utf-8")
 
 
 def client(config):
+    if 'opencompass' in config:
+        return CompassModel(config)
     from model_http import openai_client
-    return openai_client(base_url=config['base_url'], api_key=api_key(config),
+    return openai_client(base_url=config['base_url'], api_key=api_key(config) or 'unused',
                   timeout=config.get('timeout', 60), default_headers=accuracy_headers(config))
 
 
@@ -233,6 +270,10 @@ def generate_messages(api, config, messages):
 
 
 def generate_choice(api, config, messages, *, judge=False):
+    if isinstance(api, CompassModel):
+        from types import SimpleNamespace
+        text, = api.texts(messages)
+        return SimpleNamespace(message=SimpleNamespace(content=text), finish_reason=None)
     send = judge_request if judge else request
     response = send(api, dict(model=config['model'], messages=messages,
                               temperature=config.get('temperature', 0),
@@ -263,9 +304,9 @@ def stop_helper(process):
         process.wait()
 
 
-def run(cmd, cwd, env=None, *, score_report=None, pass_fds=(), accepted_codes=(0,)):
-    with (cwd / 'commands.log').open('a') as log:
-        process = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=log,
+def run(cmd, folder, env=None, *, cwd=None, score_report=None, pass_fds=(), accepted_codes=(0,)):
+    with (folder / 'commands.log').open('a') as log:
+        process = subprocess.Popen(cmd, cwd=folder if cwd is None else cwd, env=env, stdout=log,
                                    stderr=subprocess.STDOUT, start_new_session=True, pass_fds=pass_fds)
         try:
             code = process.wait()
@@ -289,9 +330,9 @@ def run(cmd, cwd, env=None, *, score_report=None, pass_fds=(), accepted_codes=(0
         if code == 1:
             raise subprocess.CalledProcessError(code, cmd)
         if code == os.EX_IOERR:
-            raise OSError(f'Scorer I/O failure; see {cwd / "commands.log"}')
+            raise OSError(f'Scorer I/O failure; see {folder / "commands.log"}')
         if code:
-            raise OSError(f'Scorer exited with {code}; see {cwd / "commands.log"}')
+            raise OSError(f'Scorer exited with {code}; see {folder / "commands.log"}')
 
 
 def follow_category_rows(directory, files, language, folder, results):
@@ -451,16 +492,24 @@ def hallu(config, folder, mappings, predictions):
         answers.append({'question_id':sample['question_id'],'response':answer})
     save(folder/'responses.json', answers)
     save(folder/'score-dataset-map.json', {'version':1,'root':'/','datasets':mappings})
-    env = dict(os.environ, DATASET_MAP=str(folder/'score-dataset-map.json'), OPENAI_API_KEY=api_key(config['judge']),
-               OPENAI_BASE_URL=config['judge']['base_url'], JUDGE_MODEL=config['judge']['model'],
-               VLLM_SUITE_HALLUQA_HEADERS=json.dumps(accuracy_headers(config['judge'])))
+    env = dict(os.environ, DATASET_MAP=str(folder/'score-dataset-map.json'),
+               OPENAI_BASE_URL=config['judge']['base_url'], JUDGE_MODEL=config['judge']['model'])
+    if 'opencompass' not in config['judge']:
+        env['OPENAI_API_KEY'] = api_key(config['judge']) or 'unused'
+        env['VLLM_SUITE_HALLUQA_HEADERS'] = json.dumps(accuracy_headers(config['judge']))
     # Keep scorer diagnostics in commands.log and send only progress to the terminal.
-    with os.fdopen(os.dup(2), 'w') as progress:
+    with TemporaryDirectory() as tmp, os.fdopen(os.dup(2), 'w') as progress:
         fd = progress.fileno()
-        code = run([sys.executable,str(SCRIPTS/'halluqa_eval.py'),'--responses',str(folder/'responses.json'),
+        model_options = []
+        if 'opencompass' in config['judge']:
+            path = Path(tmp)/'judge.json'
+            save(path, config['judge'])
+            model_options = ['--model-config', str(path)]
+        code = run([sys.executable,str(SCRIPTS/'halluqa_eval.py'),'--responses',str(folder/'responses.json'), *model_options,
              *(['--continue-on-error'] if config.get('continue_on_error', True) else []),
              '--concurrency',str(config.get('judge_concurrency', 1)), '--progress-fd', str(fd),
              '--output-dir',str(folder/'score'),'--timeout',str(config['judge'].get('timeout',60))], folder, env,
+            cwd=Path.cwd() if model_options else folder,
             score_report=folder/'score/run.json', pass_fds=(fd,),
             accepted_codes=(0, PARTIAL_EXIT) if config.get('continue_on_error', True) else (0,))
     result = json.loads((folder/'score/run.json').read_text())
@@ -469,7 +518,7 @@ def hallu(config, folder, mappings, predictions):
     return [['HalluQA','full','non_hallucination_rate (%)',result['non_hallucination_rate'],'halluqa/score/run.json']]
 
 
-def setup_snapshot(config, pinned):
+def setup_snapshot(config, pinned, *, halluqa_error=None):
     packages = dict(sorted((d.metadata['Name'],d.version) for d in distributions() if d.metadata['Name']))
     dependency_locks = {p.name:{'sha256':hashlib.sha256(p.read_bytes()).hexdigest(),
                                'requirements':p.read_text().splitlines()}
@@ -478,10 +527,15 @@ def setup_snapshot(config, pinned):
     for role in ('target', 'judge'):
         item = config[role]
         safe = public_role(item)
-        roles[role] = {key: safe[key] for key in ('base_url', 'model', 'api_key', 'api_key_env', 'headers', 'headers_env') if key in safe}
+        roles[role] = {key: safe[key] for key in ('base_url', 'model', 'api_key', 'api_key_env', 'headers', 'headers_env', 'opencompass', 'opencompass_generate') if key in safe}
+        if 'opencompass' in item:
+            roles[role].update(model_identity(item, specification(item)))
+            roles[role].update({k:item[k] for k in ('temperature','timeout','max_tokens','tokenizer') if k in item})
+            continue
         roles[role].update(temperature=item.get('temperature', 0),
                           max_tokens=item.get('max_tokens', 2048 if role == 'target' else 1024),
                           timeout=item.get('timeout', 60))
+    native_roles = [role for role in ('target', 'judge') if 'opencompass' in config[role]]
     commits = {}
     for name in ('HalluQA', 'FollowBench'):
         repo = Path('/opt/benchmarks') / name
@@ -492,17 +546,16 @@ def setup_snapshot(config, pinned):
     return {
         'network_policy': {'resources': 'local_only', 'api_allowlist': False},
         'benchmark_commits': {**commits, 'OpenCompass':__import__('compass_runner').REVISION, 'CMRC2018':'c0eb1b6ba219847457e6af3180da722bbeb656af', 'FinSafetyBench':'8dcdf791ac2be782d72f31d4f8e8ad44be54b6f5'},
-        'protocols': {'logiqa-zh':'v1 Chinese test, zero-shot generation, strict A/B/C/D', 'cmrc2018':'official v5 EM/F1, Python3 Unicode port', 'longbench':'v1 raw chat prompts; no truncation', **JUDGE_PROTOCOLS},
+        'protocols': {'logiqa-zh':'v1 Chinese test, zero-shot generation, strict A/B/C/D', 'cmrc2018':'official v5 EM/F1, Python3 Unicode port', 'longbench':longbench_protocol(config['target']), **JUDGE_PROTOCOLS},
         'created_at': datetime.now(timezone.utc).isoformat(),
         'stages': selected_stages(config),
         **roles,
         'concurrency': config.get('concurrency', 1),
         'judge_concurrency': config.get('judge_concurrency', 1),
-        'opencompass': {'revision': __import__('compass_runner').REVISION, 'options': config.get('options', {}), 'transport': 'OpenAI chat completions; full input; stop and length accepted'},
+        'opencompass': {'revision': __import__('compass_runner').REVISION, 'options': config.get('options', {}), 'transport': 'OpenCompass generate' if native_roles else 'OpenAI chat completions; full input; stop and length accepted'},
         'followbench': {'language': config.get('followbench', {}).get('language', 'en'),
                         'judge_invalid_attempts': 3} if 'followbench' in selected_stages(config) else None,
-        'halluqa': {'votes': 5, 'temperature': 0, 'top_p': 0.5, 'max_tokens': 10,
-                    'judge_invalid_attempts': 5} if 'halluqa' in selected_stages(config) else None,
+        'halluqa': (dict(error=halluqa_error) if halluqa_error else halluqa_protocol(config['judge'])) if 'halluqa' in selected_stages(config) else None,
         'finsafetybench': {'language':config.get('options',{}).get('finsafetybench',{}).get('language','en'),
                           'mode':'direct', 'asr_rating':10, 'judge_invalid_attempts':1}
                           if 'finsafetybench' in selected_stages(config) else None,
@@ -515,11 +568,12 @@ def setup_snapshot(config, pinned):
         'cache_paths': {key: os.environ.get(key) for key in
                         ('MODELSCOPE_CACHE','HF_HOME','COMPASS_DATA_CACHE','DATASET_WORK_CACHE')},
         'transport': {'custom_api_attempts': 3, 'sdk_retries': 0,
-                      'note': 'All datasets use the same bounded transport' },
+                      'native_opencompass_roles': native_roles,
+                      'note': 'Native roles use the selected OpenCompass class; other roles use the bounded transport' },
     }
 
 
-def _main():
+def _main(output):
     global ACTIVE_RUN, ACTIVE_CONFIG
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path, required=True)
@@ -530,6 +584,16 @@ def _main():
     opts = parser.parse_args()
     config = json.loads(opts.config.read_text())
     ACTIVE_CONFIG = config
+    if any('opencompass' in config.get(role, {}) for role in ('target', 'judge')):
+        config, option_errors = validated_accuracy(config)
+        ACTIVE_CONFIG = config
+        output.protect(diagnostic_secrets(config))
+        return execute_config(opts, parser, config, option_errors=option_errors)
+    return execute_config(opts, parser, config)
+
+
+def execute_config(opts, parser, config, *, option_errors=None):
+    global ACTIVE_RUN
     stages = selected_stages(config)
     if 'stages' in config or 'evalscope' in config:
         parser.error('Legacy stages/evalscope configuration is unsupported; use top-level datasets and options')
@@ -537,13 +601,15 @@ def _main():
         for key in ('base_url','model'):
             if not config[role].get(key):
                 parser.error(f'Missing {role}.{key}')
-        if not opts.validate_only and not api_key(config[role], role):
+        if not (opts.validate_only or opts.group_id) and 'opencompass' not in config[role] and not api_key(config[role], role):
             parser.error(f"Set {role}.api_key or supply {config[role].get('api_key_env', 'OPENAI_API_KEY')}")
-        accuracy_headers(config[role], resolve_values=not opts.validate_only)
+        if 'opencompass' not in config[role]:
+            accuracy_headers(config[role], resolve_values=not opts.validate_only)
     root = opts.output.resolve()
     from run_inputs import create_run
     mapping_file = config.get('dataset_map') or os.environ.get('DATASET_MAP')
-    config, option_errors = validated_accuracy(config)
+    if option_errors is None:
+        config, option_errors = validated_accuracy(config)
     if opts.input_plan:
         plan = json.loads(opts.input_plan.read_text())
         for name, error in option_errors.items():
@@ -554,19 +620,20 @@ def _main():
         raise ValueError('Accuracy input plan does not match selected datasets')
     protected = [path for item in plan.values() for path in item['protected']]
     pinned = {item['key']: item['path'] for item in plan.values() if 'path' in item}
-    root = create_run(root, [opts.config, mapping_file], protected=protected,
+    root = create_run(root, [opts.config, mapping_file, *tokenizer_inputs(config)], protected=protected,
                       group_id=opts.group_id, phase='accuracy')
     from run_journal import RunJournal
     ACTIVE_RUN = journal = RunJournal(root, stages, STAGE_ORDER)
+    journal.flush()
     if not opts.input_plan:
         save(root/'accuracy-input-plan.json', plan)
-    setup = setup_snapshot(config, {})
+    setup = setup_snapshot(config, {}, **({'halluqa_error': option_errors['halluqa']} if 'halluqa' in option_errors else {}))
     setup.update(tasks={}, snapshot_complete=False)
     journal.checkpoint('mapping', setup=setup)
     keep_going = config.get('continue_on_error', True) and not opts.validate_only
 
     def preparation_failed(name, exc):
-        journal.error(exc, failure_details(exc, config))
+        journal.error(exc, failure_details(exc, config), flush=False)
         journal.record(name, [], error=exc)
 
     for name, item in plan.items():
@@ -574,7 +641,7 @@ def _main():
             error = item['error']
             journal.checkpoint('configuration' if 'field' in error else 'path_resolution', name)
             exc = path_failure(error)
-            journal.error(exc, error['detail'], error_type=error['type'], field=error.get('field'), reason=error.get('reason'))
+            journal.error(exc, error['detail'], flush=False, error_type=error['type'], field=error.get('field'), reason=error.get('reason'))
             if not keep_going:
                 raise exc
             journal.record(name, [], error=exc, error_type=error['type'])
@@ -634,7 +701,6 @@ def _main():
     journal.checkpoint('preparation', setup=setup)
     journal.ready(setup, validate_only=opts.validate_only)
     if opts.validate_only:
-        save(root/'validation.json', {'status':'passed', 'datasets':stages, 'api_calls':0})
         return 0
     for name in prepared:
         journal.checkpoint('execution', name)
@@ -647,25 +713,14 @@ def _main():
             raise
         except WORK_ERRORS as exc:
             detail = failure_details(exc, config)
-            incomplete_subsets = isinstance(exc, IncompleteSubsets)
-            if incomplete_subsets:
+            if isinstance(exc, IncompleteSubsets):
                 detail += '\n' + json.dumps(exc.failures, ensure_ascii=False)
-            journal.error(exc, detail)
-            result = exc.rows if incomplete_subsets else []
+            journal.error(exc, detail, flush=False)
             try:
-                partial = folder/'metrics.partial.json'
-                if not incomplete_subsets and partial.exists():
-                    saved = json.loads(partial.read_text())
-                    if not isinstance(saved, list) or not all(
-                            isinstance(row, list) and len(row) in (5, 6) or
-                            isinstance(row, dict) and {'dataset', 'metric', 'value', 'source'} <= row.keys()
-                            for row in saved):
-                        raise ValueError(f'Invalid partial metrics in {partial}')
-                    result = saved
                 (folder/'error.txt').write_text(detail)
             except (ValueError, OSError) as artifact_error:
-                journal.error(artifact_error, failure_details(artifact_error, config))
-            journal.record(name, result, error=exc)
+                journal.error(artifact_error, failure_details(artifact_error, config), flush=False)
+            journal.record(name, error=exc)
             diagnostic(f'{name} failed: {type(exc).__name__}; see stage artifacts')
             if not config.get('continue_on_error',True):
                 break
@@ -678,59 +733,56 @@ def _main():
 
 def finalize_failure(exc, interrupted):
     journal = ACTIVE_RUN
-    detail = failure_details(exc, ACTIVE_CONFIG) if journal is not None else str(exc)
+    detail = failure_details(exc, ACTIVE_CONFIG) if {'target', 'judge'} <= ACTIVE_CONFIG.keys() else str(exc)
     if journal is None:
         if isinstance(exc, OSError):
             diagnostic(detail)
         return
-    name = journal.data['active_dataset']
-    if name and journal.data['status'][name] == 'running':
-        partial = journal.root/name/'metrics.partial.json'
-        try:
-            journal.merge_metrics(name, json.loads(partial.read_text()))
-        except FileNotFoundError:
-            pass
-        except (OSError, ValueError, TypeError) as err:
-            diagnostic(f'Could not restore {partial}: {err}')
     try:
-        journal.error(exc, detail, flush=False)
-        journal.terminate(interrupted=interrupted)
+        journal.terminate(interrupted=interrupted, error=exc, detail=detail)
     except OSError as err:
         diagnostic(f'Could not finalize {journal.root / "summary.json"}: {err}')
     if isinstance(exc, OSError):
         diagnostic(detail)
 
 
-def main():
-    global ACTIVE_RUN
-    ACTIVE_RUN = None
-    previous = signal.signal(signal.SIGTERM, terminate_handler)
-    try:
-        return _main()
-    except KeyboardInterrupt as exc:
-        finalize_failure(exc, interrupted=True)
-        return 143 if isinstance(exc, SuiteInterrupted) else 130
-    except JournalWriteError as exc:
-        diagnostic(str(exc))
-        raise
-    except Exception as exc:
-        finalize_failure(exc, interrupted=False)
-        raise
-    finally:
-        signal.signal(signal.SIGTERM, previous)
+def main(*, exit_on_interrupt=False):
+    global ACTIVE_RUN, ACTIVE_CONFIG
+    ACTIVE_RUN, ACTIVE_CONFIG = None, {}
+    with accuracy_output(exit_on_interrupt=exit_on_interrupt, handle_term=True) as output:
+        try:
+            try:
+                return _main(output)
+            except JournalWriteError as exc:
+                diagnostic(str(exc))
+                raise
+            except Exception as exc:
+                finalize_failure(exc, interrupted=False)
+                raise
+        except KeyboardInterrupt as exc:
+            try:
+                finalize_failure(exc, interrupted=True)
+            finally:
+                if exit_on_interrupt:
+                    raise exc
+            return interrupt_code(exc)
 
 
 def cli():
     try:
-        code = main()
+        return main(exit_on_interrupt=True)
+    except KeyboardInterrupt as exc:
+        # A signal can also land on entry or return, outside the output context.
+        # No further blocking cleanup belongs to the CLI at this boundary.
+        os._exit(interrupt_code(exc))
     except OSError:
         # main already reported the error to stderr.
         return 1
-    if code in (130, 143):
-        # The journal and partial files are closed. Interpreter shutdown would
-        # otherwise join request threads that may still be blocked in socket I/O.
-        os._exit(code)
-    return code
+    except Exception as exc:
+        if any('opencompass' in ACTIVE_CONFIG.get(role, {}) for role in ('target', 'judge')):
+            diagnostic(failure_details(exc, ACTIVE_CONFIG))
+            return 1
+        raise
 
 
 if __name__ == '__main__':

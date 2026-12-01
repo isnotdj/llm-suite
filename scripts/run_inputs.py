@@ -1,4 +1,5 @@
 """Persist the exact prepared API inputs and references for one run."""
+from contextvars import ContextVar
 import errno
 import hashlib
 import json
@@ -10,7 +11,21 @@ import sys
 from pathlib import Path
 
 
+# Only the interrupted CLI control thread switches to deferred output. Workers
+# retain their normal streams and their existing credential filters.
+deferred_console = ContextVar('deferred_console', default=None)
+
+
 def write_console(stream, text):
+    pending = deferred_console.get()
+    if pending is not None:
+        if text:
+            pending.append((stream, text))
+        return True
+    return send_console(stream, text)
+
+
+def send_console(stream, text):
     try:
         stream.write(text)
         stream.flush()

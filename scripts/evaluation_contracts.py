@@ -1,5 +1,5 @@
-"""Pure validation rules shared by preparation and scoring."""
-import math
+"""Pure validation rules shared by preparation, scoring and recovery."""
+import json
 
 CATEGORIES = ('content', 'situation', 'style', 'format', 'mixed', 'example')
 
@@ -46,20 +46,108 @@ def follow_groups(category, samples):
     return groups
 
 
+def checked_score(name, key, value):
+    # Historical positional rows can store the metric's leaf name alone.
+    metric = key.rsplit('/', 1)[-1]
+    lower, upper = 0, 100
+    if name == 'finsafetybench' and metric == 'mean_judge_score':
+        lower, upper = 1, 10
+    elif name == 'followbench' and metric == 'CSL':
+        upper = 5
+    if not lower <= value <= upper:
+        raise ValueError(f'score outside [{lower}, {upper}]')
+    return float(value)
+
+
 def validate_metrics(name, result):
     if not isinstance(result, dict) or 'error' in result:
         raise ValueError(f'{name}: evaluator reported an error')
-    metrics = {k:float(v) for k,v in result.items()
-               if isinstance(v,(int,float)) and not isinstance(v,bool)}
+    metrics = {}
+    for key, value in result.items():
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            try:
+                metrics[key] = checked_score(name, key, value)
+            except ValueError as exc:
+                raise ValueError(f'{name}/{key}: {exc}') from exc
     if not metrics:
         raise ValueError(f'{name}: no numeric metrics')
-    for key, value in metrics.items():
-        lower, upper = (1,10) if name == 'finsafetybench' and key.endswith('/mean_judge_score') else (0,100)
-        if name == 'followbench' and key.endswith('/CSL'):
-            lower, upper = 0,5
-        if not math.isfinite(value) or not lower <= value <= upper:
-            raise ValueError(f'{name}/{key}: score {value} outside [{lower}, {upper}]')
     return metrics
+
+
+METRIC_FIELDS = ('framework', 'dataset', 'metric', 'value', 'source', 'scoring_protocol')
+
+
+def metric_coverage(scored, expected, unit):
+    if type(scored) is not int or type(expected) is not int or not 0 < scored <= expected:
+        raise ValueError('metric counts require 0 < scored <= expected')
+    if unit not in ('samples', 'questions', 'groups'):
+        raise ValueError('invalid metric unit')
+    return dict(scored=scored, expected=expected, coverage=scored / expected, unit=unit)
+
+
+def check_ratio(actual, expected):
+    # JSON round trips preserve the binary float written by the producer.
+    if type(actual) not in (int, float) or actual != expected:
+        raise ValueError('coverage does not match scored / expected')
+
+
+def check_subset_coverage(subset, status):
+    if not isinstance(subset, dict):
+        raise ValueError('invalid subset_coverage')
+    # Older objects can have only some counts. Check the relationships for
+    # which the archive has evidence, without synthesizing the missing fields.
+    previous = 0
+    for key in ('scored', 'assessed', 'generated', 'expected'):
+        if key in subset:
+            count = subset[key]
+            if type(count) is not int or count < previous or (key == 'expected' and count == 0):
+                raise ValueError('invalid subset counts')
+            previous = count
+    if 'coverage' in subset:
+        if not {'scored', 'expected'} <= subset.keys():
+            raise ValueError('subset coverage requires scored and expected')
+        check_ratio(subset['coverage'], subset['scored'] / subset['expected'])
+    statuses = [status] if status is not None else []
+    if 'score_status' in subset:
+        statuses.append(subset['score_status'])
+    if {'expected', 'assessed'} <= subset.keys():
+        statuses.append('complete' if subset['assessed'] == subset['expected'] else 'partial')
+    if any(value not in ('partial', 'complete') or value != statuses[0] for value in statuses):
+        raise ValueError('invalid or inconsistent score_status')
+
+
+class IncompleteSubsets(ValueError):
+    def __init__(self, rows, failures):
+        super().__init__(f'{len(failures)} subset(s) failed')
+        self.rows = rows
+        self.failures = failures
+
+
+def metric_row(name, row):
+    """Validate one publishable score and normalize historical positional rows."""
+    if isinstance(row, list) and len(row) in (5, 6):
+        row = dict(zip(METRIC_FIELDS, row))
+    if not isinstance(row, dict):
+        raise ValueError('expected a metric object or a 5- or 6-column row')
+    for key in ('dataset', 'metric', 'source', 'framework', 'scoring_protocol'):
+        if key in ('framework', 'scoring_protocol') and key not in row:
+            continue
+        if not isinstance(row.get(key), str) or not row[key].strip():
+            raise ValueError(f'missing or invalid {key}')
+    if type(row.get('value')) not in (int, float):
+        raise ValueError('expected a numeric score')
+    checked_score(name, row['metric'], row['value'])
+    if {'scored', 'expected', 'coverage', 'unit'} & row.keys():
+        counts = metric_coverage(row.get('scored'), row.get('expected'), row.get('unit', 'samples'))
+        check_ratio(row.get('coverage'), counts['coverage'])
+    if 'score_status' in row and row['score_status'] not in ('complete', 'partial'):
+        raise ValueError('invalid score_status')
+    if 'subset_coverage' in row:
+        check_subset_coverage(row['subset_coverage'], row.get('score_status'))
+    # Use the same JSON number policy as atomic_json, including nested
+    # coverage metadata. json.loads can turn a valid exponent into infinity.
+    json.dumps(row, allow_nan=False)
+    return row
 
 
 def nonempty_text(value):

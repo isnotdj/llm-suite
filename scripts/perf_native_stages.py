@@ -75,7 +75,7 @@ def native_inputs(raw):
 
 
 def workloads(raw):
-    allowed = {'vllm_bench_serve', 'profiles', 'concurrency', 'requests_per_concurrency',
+    allowed = {'sample_workers', 'vllm_bench_serve', 'profiles', 'concurrency', 'requests_per_concurrency',
                'overload_concurrency', 'soak_requests', 'slo', 'immutable_snapshots'}
     if raw.keys() - allowed:
         raise ValueError(f'Unknown native stage fields: {sorted(raw.keys() - allowed)}')
@@ -177,7 +177,7 @@ def run_stages(raw, root, stage, validate_only, summary):
         folder = root/name
         folder.mkdir()
         try:
-            run_native({'vllm_bench_serve': opts}, folder, 'all', True, {}, staged=True)
+            run_native({'sample_workers': raw.get('sample_workers', 1), 'vllm_bench_serve': opts}, folder, 'all', True, {}, staged=True)
         except ValueError as exc:
             raise ValueError(f'{name}: {exc}') from exc
         if opts['dataset_name'] == 'prefix_repetition':
@@ -232,7 +232,7 @@ def run_stages(raw, root, stage, validate_only, summary):
             params['prefix_repetition_num_prefixes'] = 1
         try:
             summary['operation'] = 'run_benchmark'
-            status = run_native({'vllm_bench_serve': params}, folder, 'all', False, child,
+            status = run_native({'sample_workers': raw.get('sample_workers', 1), 'vllm_bench_serve': params}, folder, 'all', False, child,
                                 measured_count=entry['expected'], staged=True)
         except (Exception, KeyboardInterrupt, asyncio.CancelledError) as exc:
             # Base recovery on the last successful write, never on speculative memory.

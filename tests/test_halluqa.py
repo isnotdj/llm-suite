@@ -281,7 +281,7 @@ class Tests(unittest.TestCase):
     def test_judge_exit_policy(self):
         def denied(**kwargs):
             raise StatusError(401)
-        failures = [(lambda: module.judge(self.client(denied), {}), 1)]
+        failures = [(lambda **_: module.judge(self.client(denied), {}), 1)]
         for exc, code in [(module.JudgeFailure('invalid votes'), 1),
                           (module.IncompleteJudgments('incomplete'), 1),
                           (OSError('disk full'), os.EX_IOERR),

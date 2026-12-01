@@ -7,6 +7,7 @@
 !suite.example.json
 !README.md
 !docs/
+!docs/ceval-617524a.sha256
 !docs/full-accuracy-evaluation.md
 !requirements*.lock
 !perf.example.json

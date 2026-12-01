@@ -123,7 +123,9 @@ def connection_argv(api_url, argv):
 def prepare_argv_config(raw, *, public_flags=None):
     """Parse each complete argv with the installed official parser, before creating outputs."""
     from vllm.benchmarks import serve
-    from perf_native_stages import options
+    from perf_native_stages import options, positive
+
+    positive(raw.get('sample_workers', 1), 'sample_workers')
 
     parser = benchmark_parser(serve, cli=True)
     if public_flags is not None:
@@ -164,7 +166,10 @@ def prepare_argv_config(raw, *, public_flags=None):
                 '_namespace': namespace}
 
     if 'profiles' not in raw:
-        return {'vllm_bench_serve': dict(parse(base, False), _single=True)}
+        single = {'vllm_bench_serve': dict(parse(base, False), _single=True)}
+        if 'sample_workers' in raw:
+            single['sample_workers'] = raw['sample_workers']
+        return single
     profiles = [dict(name=p['name'], vllm_bench_serve=parse(base + p['bench'], True))
                 for p in raw.pop('profiles')]
     return dict(raw, profiles=profiles, vllm_bench_serve={})
@@ -310,8 +315,9 @@ def validate_arrival_rate(args):
 
 
 def run_native(raw, root, stage, validate_only, summary, *, measured_count=None, staged=False):
-    if set(raw) != {'vllm_bench_serve'} or stage != 'all':
-        raise ValueError('Use vllm_bench_serve alone, without suite fields or --stage')
+    from perf_native_stages import positive
+    if raw.keys() - {'sample_workers'} != {'vllm_bench_serve'} or stage != 'all':
+        raise ValueError('Single runs accept vllm_bench_serve and optional sample_workers, without --stage')
     try:
         installed = version('vllm').split('+')[0]
     except PackageNotFoundError as exc:
@@ -333,6 +339,7 @@ def run_native(raw, root, stage, validate_only, summary, *, measured_count=None,
             args = parse_options(parser, opts)
     except SystemExit as exc:
         raise ValueError('Invalid vllm_bench_serve options') from exc
+    sample_workers = positive(raw.get('sample_workers', 1), 'sample_workers')
     headers = bench_headers(args.header or ())
     if args.header:
         args.header = [f'{name}={value}' for name, value in headers.items()]
@@ -392,7 +399,7 @@ def run_native(raw, root, stage, validate_only, summary, *, measured_count=None,
     if options.get('header'):
         options['header'] = list(headers)
     setup = dict(mode='vllm_bench_serve', vllm_version=installed, api_key_env='OPENAI_API_KEY',
-                 options=options)
+                 options=options, sample_workers=sample_workers)
     if measured_count is not None and export:
         setup['primary_export'] = str((Path(args.result_dir)/export_name).relative_to(root))
         setup['export_manifest_format'] = 'sha256-v1'
@@ -415,7 +422,7 @@ def run_native(raw, root, stage, validate_only, summary, *, measured_count=None,
         checkpoint = dict(summary, requests=dict(selected=None, dispatched=None, successful=None))
     atomic_json(root/'summary.json', checkpoint)
     with observe_requests(serve, counts, root, summary, measured_count,
-                          origin=origin, headers=headers, backend=backend):
+                          origin=origin, headers=headers, backend=backend, sample_workers=sample_workers):
         report = NativeReport(root, artifacts, setup['options'])
         args.save_result = args.append_result = False
         try:
@@ -496,10 +503,11 @@ def portable(value):
 
 
 @contextmanager
-def observe_requests(serve, counts, root, summary, measured_count=None, *, origin, headers=None, backend=None):
+def observe_requests(serve, counts, root, summary, measured_count=None, *, origin, headers=None, backend=None, sample_workers=1):
     # Pinned v0.11.0 sends pbar (even when None) only on measured dispatches.
     # Readiness and start/stop-profiler calls bypass the measured semaphore.
-    get_samples = serve.get_samples
+    native_samples = serve.get_samples
+    get_samples = native_samples
     backends = serve.ASYNC_REQUEST_FUNCS
     from multidict import CIMultiDict
     # Upstream removes output_lens from compact JSON after computing its report.
@@ -517,6 +525,13 @@ def observe_requests(serve, counts, root, summary, measured_count=None, *, origi
             result = await benchmark(*args, **kwargs)
             counts['tpot_samples'] = sum(length > 1 for length in result['output_lens'])
             return result
+
+    if sample_workers > 1:
+        def get_samples(args, tokenizer):
+            if args.dataset_name == 'random' and args.num_prompts > 1:
+                from perf_random_samples import parallel_samples
+                return parallel_samples(args, tokenizer, sample_workers)
+            return native_samples(args, tokenizer)
 
     def selected(*args, **kwargs):
         samples = get_samples(*args, **kwargs)
@@ -572,7 +587,7 @@ def observe_requests(serve, counts, root, summary, measured_count=None, *, origi
         serve.ASYNC_REQUEST_FUNCS = {name: observe(fn) for name, fn in backends.items()}
         yield
     finally:
-        serve.get_samples, serve.ASYNC_REQUEST_FUNCS = get_samples, backends
+        serve.get_samples, serve.ASYNC_REQUEST_FUNCS = native_samples, backends
         if measured_count is not None:
             serve.benchmark = benchmark
 

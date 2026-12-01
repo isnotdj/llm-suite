@@ -3,6 +3,7 @@
 No model/tokenizer is loaded. Full prompts are sent without silent truncation.
 """
 from eval_concurrency import WORK_ERRORS, scoring_records
+from evaluation_contracts import IncompleteSubsets
 from collections import Counter
 import copy
 import importlib.util
@@ -53,8 +54,12 @@ def validate_options(name, options):
         raise DatasetOptionError(name, field, reason)
 
     allowed = {'subsets', 'limit'} | ({'language'} if name in ('followbench','finsafetybench') else set())
+    if name == 'ceval':
+        allowed.add('split')
     if not isinstance(options, dict) or set(options) - allowed:
         reject('options', f'expected a mapping with fields from {sorted(allowed)}')
+    if 'split' in options and options['split'] not in ('test', 'val'):
+        reject('split', 'must be test or val')
     limit = options.get('limit')
     if limit is not None:
         if type(limit) is not int or limit <= 0:
@@ -106,7 +111,9 @@ def load_configs(name, path, options):
         result = list({d['abbr']:d for d in result}.values())
         for d in result:
             d['path'] = path
-            if name == 'mathbench':
+            if name == 'ceval':
+                d['reader_cfg']['test_split'] = options.get('split', 'test')
+            elif name == 'mathbench':
                 # Upstream uses mathbench_v1/<school level>/<question kind>.jsonl.
                 if d['eval_cfg']['evaluator']['type'] is CircularEvaluator:
                     d['eval_cfg']['evaluator']['type'] = MathBenchCircularEvaluator
@@ -193,19 +200,12 @@ def prepare(name, path, options, on_subset_error=None):
     return tasks
 
 
-class IncompleteSubsets(ValueError):
-    def __init__(self, rows, failures):
-        super().__init__(f'{len(failures)} subset(s) failed')
-        self.rows = rows
-        self.failures = failures
-
-
 def execute(name, tasks, config, folder, mappings):
     from run_suite import client, failure_details, generate_choice, save
     from opencompass.registry import TEXT_POSTPROCESSORS
     from compass_plugins import MathBenchCircularEvaluator, OfficialEvaluator, planned_metric_groups, strict_option
     from run_inputs import diagnostic, iter_inputs, check_inputs
-    from evaluation_contracts import validate_metrics
+    from evaluation_contracts import metric_coverage, metric_row, validate_metrics
     api = client(config['target'])
     def predict(item):
         choice = generate_choice(api, config['target'], item['messages'])
@@ -250,7 +250,9 @@ def execute(name, tasks, config, folder, mappings):
         assessed = getattr(evaluator, 'assessed_count', len(predictions))
         partial = assessed < task['count']
         report = work / 'metrics.json'
-        if name == 'cmrc2018':
+        if name == 'ceval':
+            protocol = f"OpenCompass C-Eval 5-shot ({spec['reader_cfg']['test_split']})"
+        elif name == 'cmrc2018':
             protocol = 'CMRC2018 official v5 (EM/F1)'
         elif name == 'logiqa-zh':
             protocol = 'LogiQA-zh zero-shot generation (strict A/B/C/D)'
@@ -270,14 +272,11 @@ def execute(name, tasks, config, folder, mappings):
                 expected = planned[group]
             else:
                 used, expected, unit = assessed, task['count'], 'samples'
-            if not 0 < used <= expected:
-                raise ValueError(f'{name}/{key}: invalid metric denominator {used}/{expected}')
-            denominators[key] = dict(scored=used, expected=expected, coverage=used/expected,
-                                     unit=unit)
-            result_rows.append(dict(framework='OpenCompass', dataset=name+'/'+abbr, metric=key, value=value,
-                                    source=str(report.relative_to(folder.parent)), scoring_protocol=protocol,
-                                    subset_coverage=coverage, score_status=coverage['score_status'],
-                                    **denominators[key]))
+            denominators[key] = metric_coverage(used, expected, unit)
+            row = dict(framework='OpenCompass', dataset=name+'/'+abbr, metric=key, value=value,
+                       source=str(report.relative_to(folder.parent)), scoring_protocol=protocol,
+                       subset_coverage=coverage, score_status=coverage['score_status'], **denominators[key])
+            result_rows.append(metric_row(name, row))
         save(report, dict(scoring_protocol=protocol, opencompass_revision=REVISION,
                           evaluator=type(evaluator).__name__, dataset=name, subset=abbr, count=len(predictions),
                           **coverage, metrics=metrics, metric_denominators=denominators))

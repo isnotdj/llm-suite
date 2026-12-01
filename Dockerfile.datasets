@@ -1,11 +1,22 @@
 # Build on the locally built suite image. Supply the three named input contexts
 # documented in README.md. COPY only the supported dataset paths.
 ARG SUITE_IMAGE=vllm-suite:latest
-FROM ${SUITE_IMAGE}
+FROM ${SUITE_IMAGE} AS ceval-data
 
-COPY --from=accuracy-data /ceval-exam/dev/ /nas/ceval-exam/dev/
-COPY --from=accuracy-data /ceval-exam/val/ /nas/ceval-exam/val/
-COPY --from=accuracy-data /ceval-exam/test/ /nas/ceval-exam/test/
+COPY docs/ceval-617524a.sha256 /opt/evaluation/docs/
+RUN --network=none --mount=type=bind,from=accuracy-data,source=/ceval-exam,target=/mnt/ceval-input,ro \
+    set -eu; \
+    manifest=/opt/evaluation/docs/ceval-617524a.sha256; \
+    rm -rf /nas/ceval-exam; \
+    mkdir -p /nas/ceval-exam; \
+    cd /nas/ceval-exam; \
+    while read -r digest relative_path; do \
+        install -D -m 0644 "/mnt/ceval-input/$relative_path" "$relative_path"; \
+    done < "$manifest"; \
+    sha256sum --check --strict "$manifest"
+
+FROM ceval-data AS datasets
+
 COPY --from=accuracy-data /logiqa-zh/zh_train.txt /logiqa-zh/zh_eval.txt /logiqa-zh/zh_test.txt /nas/logiqa-zh/
 COPY --from=accuracy-data /mathbench_v1/ /nas/mathbench_v1/
 COPY --from=accuracy-data /cmrc2018/cmrc2018_dev.json /nas/cmrc2018/

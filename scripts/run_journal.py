@@ -7,6 +7,9 @@ import sys
 from uuid import uuid4
 from datetime import datetime, timezone
 
+from evaluation_contracts import IncompleteSubsets, metric_row
+from run_inputs import diagnostic
+
 
 def apply_access(path, source, mode):
     """Apply source identities before mode bits (chown may clear setgid)."""
@@ -62,17 +65,18 @@ class JournalWriteError(OSError):
 class RunJournal:
     def __init__(self, root, selected, available):
         self.root = root
+        self._summary_published = False
         self.last_error = None
         self.selected = list(selected)
         self.data = dict(schema_version=2, overall_status='preparing',
             setup={'stages':list(selected), 'tasks':{}, 'snapshot_complete':False},
             phase='configuration', active_dataset=None, errors=[],
             status={n:('pending' if n in selected else 'skipped') for n in available},metrics=[])
-        self.flush()
 
     def flush(self):
         self.data['updated_at'] = datetime.now(timezone.utc).isoformat()
         self.write('summary.json', self.data)
+        self._summary_published = True
 
     def write(self, name, data):
         try:
@@ -98,6 +102,9 @@ class RunJournal:
             self.flush()
 
     def ready(self, setup, validate_only=False):
+        if validate_only:
+            # A published validated summary promises this artifact is available.
+            atomic_json(self.root/'validation.json', dict(status='passed', datasets=self.selected, api_calls=0))
         self.data['setup'] = setup
         self.data.update(phase='validated' if validate_only else 'execution', active_dataset=None)
         self.data['overall_status'] = 'validated' if validate_only else 'running'
@@ -112,16 +119,51 @@ class RunJournal:
         self.data['status'][name] = 'running'
         self.flush()
 
-    def merge_metrics(self, name, rows):
-        # Replace this dataset's committed results, so retries/interruption cannot duplicate rows.
-        normalized = [r if isinstance(r,dict) else dict(zip(
-            ('framework','dataset','metric','value','source','scoring_protocol'),r)) for r in rows]
-        self.data['metrics'] = [r for r in self.data['metrics'] if r.get('run_dataset') != name]
-        self.data['metrics'].extend(dict(r,run_dataset=name) for r in normalized)
+    def read_partial_metrics(self, name):
+        path = self.root/name/'metrics.partial.json'
+        try:
+            rows = json.loads(path.read_text())
+            if not isinstance(rows, list):
+                raise ValueError('expected a list of metric rows')
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError, RecursionError) as err:
+            # Do not put arbitrary file contents or private paths in diagnostics.
+            warning = f'Could not restore {path.name}: {type(err).__name__}'
+            if isinstance(err, json.JSONDecodeError):
+                warning += f' at line {err.lineno}, column {err.colno}'
+            self.error(err, warning, flush=False)
+            diagnostic(warning)
+            return None
 
-    def record(self, name, rows, error=None, *, error_type=None):
-        self.merge_metrics(name, rows)
-        self.data['status'][name] = 'failed: '+(error_type or type(error).__name__) if error is not None else 'complete'
+        recovered = []
+        for index, row in enumerate(rows, start=1):
+            try:
+                recovered.append(metric_row(name, row))
+            except (ValueError, RecursionError) as err:
+                self.error(err, f'{path.name} row {index}: {err}', flush=False)
+        return recovered
+
+    def merge_metrics(self, name, rows):
+        replacement = [dict(metric_row(name, row), run_dataset=name) for row in rows]
+        others = [row for row in self.data['metrics'] if row.get('run_dataset') != name]
+        self.data['metrics'] = others + replacement
+
+    def _dataset_outcome(self, name, status, rows, error):
+        # None means no in-memory result. An explicit empty list is authoritative.
+        if isinstance(error, IncompleteSubsets):
+            rows = error.rows
+        elif rows is None and self.data['status'][name] == 'running':
+            rows = self.read_partial_metrics(name)
+        if rows is not None:
+            self.merge_metrics(name, rows)
+        self.data['status'][name] = status
+
+    def record(self, name, rows=None, error=None, *, error_type=None):
+        if rows is None and error is None:
+            raise ValueError('A successful dataset must supply its score rows')
+        status = 'complete' if error is None else 'failed: ' + (error_type or type(error).__name__)
+        self._dataset_outcome(name, status, rows, error)
         self.data['active_dataset'] = None
         self.flush()
 
@@ -132,8 +174,25 @@ class RunJournal:
         self.data['status'].update({n:'not_run' for n,s in self.data['status'].items() if s=='pending'})
         self.flush()
 
-    def terminate(self, interrupted=False):
-        self.data['overall_status'] = 'interrupted' if interrupted else 'failed'
-        self.data['status'] = {n:('interrupted' if interrupted else 'failed') if s=='running'
-            else 'not_run' if s=='pending' else s for n,s in self.data['status'].items()}
+    def terminate(self, interrupted=False, *, error=None, detail=None):
+        if interrupted:
+            # A signal can land on either side of summary.json's atomic replace.
+            # Start from the published state, even if the interrupted writer had
+            # already changed its in-memory status or active dataset.
+            try:
+                self.data = json.loads((self.root/'summary.json').read_text())
+            except FileNotFoundError:
+                # Before the first replace, the registered initial state is authoritative.
+                if self._summary_published:
+                    raise
+            if self.data['overall_status'] in ('complete', 'validated', 'failed', 'interrupted'):
+                return
+        status = 'interrupted' if interrupted else 'failed'
+        name = self.data['active_dataset']
+        if name and self.data['status'][name] == 'running':
+            self._dataset_outcome(name, status, None, error)
+        if error is not None:
+            self.error(error, detail, flush=False)
+        self.data['overall_status'] = status
+        self.data['status'].update({n: 'not_run' for n, state in self.data['status'].items() if state == 'pending'})
         self.flush()

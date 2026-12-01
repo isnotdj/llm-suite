@@ -3,6 +3,8 @@ from eval_concurrency import (WORK_ERRORS, IncompleteJudgments, JudgeConfigurati
                               check_cancelled, records, scoring_records, write_records)
 from model_http import ModelOriginError, validated_api_key
 from run_journal import atomic_json
+from compass_model import CompassModel, NativeRole, halluqa_protocol, public_model_name, specification
+import sys
 import argparse
 import ast
 import hashlib
@@ -106,6 +108,11 @@ def judge(client, parameters, sleep=time.sleep):
     # The pinned scorer asks for five choices, checks the returned contents,
     # and uses a fixed >2 threshold regardless of how many choices arrive.
     for _ in range(5):
+        if isinstance(client, CompassModel):
+            votes = client.texts(parameters['messages'], count=5)
+            if all(vote in ('是', '否') for vote in votes):
+                return votes
+            continue
         response = judge_request(client, {**parameters, 'n': 5}, sleep=sleep)
         choices = getattr(response, 'choices', None)
         if not isinstance(choices, list) or any(not hasattr(getattr(c, 'message', None), 'content') for c in choices):
@@ -122,10 +129,11 @@ def judge(client, parameters, sleep=time.sleep):
 PARTIAL_EXIT = 3
 
 
-def main():
+def main(*, exit_on_interrupt=False):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--responses', type=Path, required=True)
     parser.add_argument('--output-dir', type=Path, required=True, help='Must not already exist')
+    parser.add_argument('--model-config', type=Path, help='OpenCompass judge role from the accuracy runner')
     parser.add_argument('--judge-model', default=os.environ.get('JUDGE_MODEL'))
     parser.add_argument('--base-url', default=os.environ.get('OPENAI_BASE_URL'))
     parser.add_argument('--official-dir', type=Path, default=Path('/opt/benchmarks/HalluQA'))
@@ -134,13 +142,38 @@ def main():
     parser.add_argument('--concurrency', type=int, default=1)
     parser.add_argument('--timeout', type=float, default=60)
     args = parser.parse_args()
-    key = os.environ.get('OPENAI_API_KEY')
-    if not args.judge_model or key is None:
-        parser.error('JUDGE_MODEL/--judge-model and OPENAI_API_KEY are required')
-    try:
-        key = validated_api_key(key, 'OPENAI_API_KEY')
-    except ValueError as exc:
-        parser.error(str(exc))
+    if args.model_config:
+        role = NativeRole.prepare(json.loads(args.model_config.read_text()))
+        from accuracy_output import accuracy_output
+        from run_suite import diagnostic_secrets, failure_details
+        config = dict(target=role, judge=role)
+        try:
+            specification(role, halluqa=True)
+        except Exception as exc:
+            print(failure_details(exc, config), file=sys.stderr)
+            return os.EX_SOFTWARE
+        with accuracy_output(exit_on_interrupt=exit_on_interrupt) as output:
+            output.protect(diagnostic_secrets(config))
+            try:
+                return score(args, parser, role)
+            except Exception as exc:
+                # Preserve the scorer exit classification without reprinting secrets.
+                traceback.print_exc()
+                if isinstance(exc, (JudgeError, IncompleteJudgments)):
+                    return 1
+                return os.EX_IOERR if isinstance(exc, OSError) else os.EX_SOFTWARE
+    return score(args, parser, None)
+
+
+def score(args, parser, role):
+    if role is None:
+        key = os.environ.get('OPENAI_API_KEY')
+        if not args.judge_model or key is None:
+            parser.error('JUDGE_MODEL/--judge-model and OPENAI_API_KEY are required')
+        try:
+            key = validated_api_key(key, 'OPENAI_API_KEY')
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.concurrency < 1:
         parser.error('--concurrency must be positive')
     if args.timeout <= 0:
@@ -149,9 +182,13 @@ def main():
     configure([args.base_url or 'https://api.openai.com/v1'])
     from model_http import openai_client
     from importlib.metadata import version
-    client = openai_client(api_key=key, base_url=args.base_url,
-                    timeout=args.timeout,
-                    default_headers=json.loads(os.environ.get('VLLM_SUITE_HALLUQA_HEADERS', '{}')))
+    if args.model_config:
+        client = CompassModel(role, halluqa=True)
+    else:
+        headers = json.loads(os.environ.get('VLLM_SUITE_HALLUQA_HEADERS', '{}'))
+        client = openai_client(api_key=key, base_url=args.base_url,
+                        timeout=args.timeout,
+                        default_headers=headers)
     source = args.official_dir / 'calculate_metrics.py'
     from dataset_mapping import read_entries
     mapping = read_entries(names=['halluqa'])['halluqa']
@@ -174,15 +211,18 @@ def main():
     prompt = official_prompt(source)
     args.output_dir.mkdir(parents=True, exist_ok=False)
     metadata = {
-        'status': 'running', 'judge_model': args.judge_model,
-        'base_url': str(client.base_url), 'openai_version': version('openai'),
-        'temperature': 0, 'top_p': 0.5, 'votes': 5, 'max_tokens': 10,
-        'timeout_seconds': args.timeout, 'transport_attempts': 3,
+        'status': 'running', 'openai_version': version('openai'),
         'invalid_batch_attempts': 5, 'sample_count': len(data),
         'official_commit': '7e5c67398d7fee013c37ec1d6afafa76f9836180',
         'sha256': {str(p.name): hashlib.sha256(p.read_bytes()).hexdigest()
                    for p in (source, data_path, args.responses, Path(__file__))},
     }
+    if args.model_config:
+        metadata.update(transport='OpenCompass generate', **client.protocol)
+    else:
+        metadata.update(judge_model=public_model_name(dict(api_key=key, headers=headers), args.judge_model),
+                        base_url=str(client.base_url),
+                        timeout_seconds=args.timeout, transport_attempts=3, **halluqa_protocol({}))
     meta_path = args.output_dir / 'run.json'
     atomic_json(meta_path, metadata)
     def judge_sample(item):
@@ -209,6 +249,9 @@ def main():
             raise IncompleteJudgments("No successful HalluQA judgments")
         metadata.update(status='complete' if count == len(data) else 'partial', judged_count=count,
                         invalid_judge_count=invalid, non_hallucination_rate=round(correct / count * 100, 2))
+    except KeyboardInterrupt:
+        metadata.update(status='interrupted')
+        raise
     except WORK_ERRORS as exc:
         metadata.update(status='failed', error_type=type(exc).__name__)
         if isinstance(exc, SystemExit):
@@ -221,7 +264,7 @@ def main():
 
 def cli():
     try:
-        return main()
+        return main(exit_on_interrupt=True)
     except (JudgeError, IncompleteJudgments):
         traceback.print_exc()
         return 1

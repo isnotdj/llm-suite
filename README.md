@@ -36,6 +36,42 @@ execution:
 
 保存后执行 `vllm-suite`。需要裁判的科目（HalluQA、FollowBench、FinSafetyBench）在 `execution.accuracy.judge` 中配置裁判模型。[九项精度评测与数据准备](docs/full-accuracy-evaluation.md)
 
+**使用 OpenCompass 官方模型类。** 在目标 `model` 或 `execution.accuracy.judge` 下分别配置 `opencompass`。例如目标模型走 Chat Completions 流式接口：
+
+```yaml
+model:
+  name: your-model
+  base_url: http://target-server:8000/v1
+  api_key: "your-key"
+  tokenizer: /opt/tokenizers/qwen3.8-flash-next  # 选择与服务端匹配的本地 tokenizer
+  opencompass:
+    type: OpenAISDKStreaming
+    stream: true
+    retry: 2
+    openai_extra_kwargs:
+      top_p: 0.9
+  opencompass_generate:
+    max_out_len: 2048
+execution:
+  accuracy:
+    datasets: [ceval]
+```
+
+`type` 支持固定版本 `opencompass.models` 导出的远程模型类名，也支持该包内的完整类路径。其余字段按原名传给官方构造函数，`opencompass_generate` 中的字段传给官方 `generate()`。可填写该类接受的 YAML 可表示参数；构造器签名在预检阶段校验。`status_code_mappings` 的 HTTP 状态码在 YAML 中写为带引号的键，例如 `{"429": "rate limited"}`，接入层将其还原成官方类使用的整数键。省略 `opencompass` 时沿用原有精度客户端。压测继续由 vLLM 负责。
+
+角色提供模型名、服务地址和 tokenizer。要求完整 `url` 的类在 `opencompass.url` 填写请求地址。`OpenAISDK` 和 `OpenAISDKStreaming` 可继承显式角色密钥和请求头。继承时所有服务地址须同源，HTTP 客户端禁用环境代理，并拒绝显式代理、跟随重定向和未经验证的传输设置。原生 key 覆盖角色 key，同名原生头覆盖对应共享头，其余共享头继续生效。其他类使用各自的原生认证参数。角色显式设置的 `max_tokens` 提供 `max_out_len`。常规生成省略该字段时使用官方默认值。精度进程与原生裁判子进程在转发标准输出及标准错误前遮盖已知配置密钥和请求头值。配置快照只公开已知的数值和开关参数，重跑前需恢复脱敏字段。
+
+精度参数通过 JSON 传给工作进程。YAML 中的日期字符串请加引号（例如 `"2026-11-30"`）；不兼容的值会在发起压测前报出字段位置。目标和裁判的相对 tokenizer 路径以启动套件时的工作目录为基准，HalluQA 裁判子进程沿用这个目录。本地 tokenizer 目录都是输入，输出目录应与它们分开。以 `./` 或 `../` 开头的路径即使尚未创建，也会在创建运行目录前检查重叠。官方 verbose 日志中的请求头值在输出时脱敏，包括 Python 字典和 JSON 打印产生的转义形式。
+
+例如 `model.api_key_env: PERF_KEY` 配合 `model.opencompass.key: ENV` 时，perf 读取 `PERF_KEY`，OpenAI 精度类读取 `OPENAI_API_KEY`。后者缺失或为空时，精度预检报错；串行运行会在启动 perf 前发现此错误。使用原生认证并配置 `opencompass.openai_proxy_url: ENV` 时，精度预检也会检查 `OPENAI_PROXY_URL` 是否已设置。共享 `headers.Authorization` 会作为 SDK 请求头发送，覆盖 SDK 自动生成的 Bearer 头。共享头与原生头同名时，`openai_extra_kwargs.extra_headers` 优先，其次是 `http_client_cfg.headers`，名称按大小写不敏感匹配。只跑 accuracy 时，已覆盖的共享头无需设置对应环境变量。只跑 perf 时不会解析 OpenCompass 类。
+
+对 `OpenAISDK` 和 `OpenAISDKStreaming`，精度 `setup.json` 中的 `target.model` 和 `judge.model` 保留角色配置名，同一角色的 `effective_model` 记录最终请求体中的模型标识。HalluQA 的 `score/run.json` 同样记录裁判的 `effective_model`。共享模型名和请求模型标识按相同规则归档。请求头值包括 OpenAISDKResponse 的 `response_kwargs.extra_headers` 和 `openai_extra_kwargs.extra_headers` 中配置的值。只要模型名包含该角色的已知密钥或请求头值，统一配置快照和精度报告就把该标识写为 `[REDACTED]`，重跑时需填回原值。精度 CLI 收到中断信号后，进度条和收尾诊断暂存，先将运行状态和可恢复的子集成绩写盘，再给 stdout 和 stderr 合计最多 1 秒转发剩余日志。每个数据集的最终提交只选一个成绩来源。正常完成使用返回的行集，`IncompleteSubsets` 使用异常携带的行集（空列表也有效）。执行中发生其他异常或中断时，只读当前数据集最近一次原子写入的 `metrics.partial.json`。单独写完子集报告尚未更新检查点时，该子集不参与中断恢复。汇总一次性发布成绩、错误和数据集状态；已发布的其他数据集保持原成绩。可解析的 `metrics.partial.json` 按行恢复有效分数；评分生成、检查点恢复和汇总写入共用指标行校验。带计分样本数的行要求 `0 < scored <= expected`，覆盖率须与 `scored / expected` 一致。子集完成状态按已评估样本数判断，各指标保留自己的计分单位和分母。旧版 5、6 列成绩行可直接恢复。格式错误、分数非数值或越界、含非有限数值的行会跳过，原因和行号（从 1 开始）记入 `summary.json.errors`。整个文件无法解析时记录文件级错误。评测结束后在排空日志期间收到 SIGINT 或 SIGTERM，同样从收到信号起最多等待 1 秒，分别以 130 或 143 退出，保留已经写盘的评测结果。下游停止读取时，末尾日志可能被丢弃。
+
+流式类可用 `opencompass_generate.temperature` 设置生成温度。如果同时填写原生构造参数 `opencompass.temperature`，由官方类决定优先级。**非流式 `OpenAISDK` 请在构造参数里设温度**，例如 `opencompass: {type: OpenAISDK, temperature: 0.8}`。固定版本的非流式类从构造参数读取请求温度，单独设置 `opencompass_generate.temperature` 会在常规请求中发送 `null`。
+
+非流式 Chat Completions 选择 `OpenAISDK`。固定版本的 `OpenAISDKStreaming(stream=False)` 回退调用存在参数数量错误。HalluQA 原生裁判支持上述两个 SDK 类，每题顺序生成五票，题间并发由 `judge_concurrency` 控制。协议默认长度为 10、温度为 0、top_p 为 0.5。裁判同时设置 `extra_body` 和 `openai_extra_kwargs.extra_body` 时，后者替换前者；接入层按最终请求判断 temperature 和 top_p，缺少 top_p 时补 0.5。两个参数容器均可省略或填 `null`；显式的 `top_p: null` 会原样发送。显式 `judge.max_tokens` 可覆盖长度，`judge.opencompass_generate.max_out_len` 优先。裁判协议不兼容时按 HalluQA 阶段错误处理。精度运行的 `setup.json` 和 HalluQA 裁判的 `score/run.json` 都用 `effective_sampling` 记录合并后的采样字段（如 temperature 和 top_p），并单独保留脱敏的构造和生成参数。LongBench 在 `setup.json` 的 `protocols.longbench` 中记录目标模型类及其构造器公开的裁剪模式和序列长度上限。
+
+
 ### 只跑压测
 
 ```yaml
@@ -83,6 +119,8 @@ execution:
 
 ### 完整 YAML 与压测参数
 
+纯文本 random 压测可在 `execution.perf` 下设置 `sample_workers: 8`，single 和各分阶段均生效。默认值为 1，使用原生采样。设置大于 1 时，每轮共用原生 seed 和前缀，按原顺序并行生成 prompt；其他数据集和单样本轮次仍走原生路径。中断压测或任一采样进程失败时，套件终止并回收本轮采样进程。每个采样进程加载 tokenizer，按客户端可用 CPU 和内存设置数量。请求并发由 single 的 `--max-concurrency` 或 scan 的 `concurrency` 控制。
+
 调用 `vllm bench serve` 时，终端实时显示原生启动信息、请求进度条和结果表。进度条写入 stderr，启动信息和结果表写入 stdout。每轮结果表同时保存在运行目录的 `vllm-report.txt`。终端输出或进度条的管道断开后，测量和结果归档继续运行。
 
 精度评测默认向 stderr 显示各数据集、子集的目标模型生成进度（`target`）。需要裁判模型的科目还会显示评分进度（`judge`）。计数单位是样本，同一条样本的重试或多票评分只计一次。
@@ -97,11 +135,11 @@ vLLM 0.11.0 原生后端负责发流、SSE 解析、成功判定和计时。例�
 
 压测和精度共用目标模型请求头和密钥。可直接填写 `model.api_key` 和 `model.headers`，例如 `headers: {X-Route: "canary"}`。裁判在 `execution.accuracy.judge` 使用相同字段。运行配置快照对这些值脱敏，原始配置文件含明文。也可用 `headers_env` 引用环境变量。例如 `headers_env: {X-Tenant-ID: TARGET_TENANT_ID}` 会将容器内 `TARGET_TENANT_ID` 的值作为 `X-Tenant-ID` 发送。用 `docker run -e TARGET_TENANT_ID ...` 传入宿主机已导出的变量。独立 `eval-suite` 的 JSON 配置对应 `target.headers_env` 和 `judge.headers_env`。压测可用 `execution.perf.bench: [--header, "X-Route=load"]` 覆盖单个请求头。分阶段压测的 `profiles[].bench` 优先级最高。同名头忽略大小写，其他头继续继承。独立 JSON 的顶层和 profile 的 `vllm_bench_serve.header` 也按此规则合并。压测会在首次发流前校验每个档位合并后的请求头。
 
-`--header` 使用 `NAME=VALUE`，名称和值两端的空格、制表符会被移除，值中可包含等号。发送时使用的头值也用于对错误信息脱敏。单次 embeddings 压测以及 `--profile` 的启动、停止请求也会携带这些头；目标模型和裁判只跟随同源重定向（协议、主机、端口都相同）。HalluQA 裁判拒绝跨域重定向；开启 `continue_on_error` 后记录该题失败并继续后续题。启用 --profile 时，vLLM 原生 benchmark 在正式测量前后调用控制端点。控制端点返回 HTTP 403 时，原生聊天后端可继续测量；traffic_status 只反映正式请求。终端或重定向日志写入失败时，任务继续向运行目录归档。
+`--header` 使用 `NAME=VALUE`，名称和值两端的空格、制表符会被移除，值中可包含等号。发送时使用的头值也用于对错误信息脱敏。单次 embeddings 压测以及 `--profile` 的启动、停止请求也会携带这些头；旧精度客户端的目标模型和裁判只跟随同源重定向（协议、主机、端口都相同）。HalluQA 裁判拒绝跨域重定向；开启 `continue_on_error` 后记录该题失败并继续后续题。启用 --profile 时，vLLM 原生 benchmark 在正式测量前后调用控制端点。控制端点返回 HTTP 403 时，原生聊天后端可继续测量；traffic_status 只反映正式请求。终端或重定向日志写入失败时，任务继续向运行目录归档。
 
 ## 打包内置数据集的镜像
 
-`vllm-suite:datasets` 包含九项精度评测数据（FollowBench 含中英文），以及压测示例使用的 ShareGPT 和 InstructCoder、三套指定模型 tokenizer。random 压测在运行时生成输入。构建前按[精度数据准备](docs/full-accuracy-evaluation.md)和[压测数据准备](docs/performance-testing.md#压测数据准备)整理两个本地目录。精度目录下应直接看到 `ceval-exam/` 等七项数据，压测目录下应有 `sharegpt/sharegpt.json` 和 `instructcoder/train.json`。HalluQA 和 FollowBench 由基础镜像提供。fat 构建通过精度入口分别校验 FollowBench 中英文的六类数据。
+`vllm-suite:datasets` 包含九项精度评测数据（FollowBench 含中英文），以及压测示例使用的 ShareGPT 和 InstructCoder、三套指定模型 tokenizer。random 压测在运行时生成输入。构建前按[精度数据准备](docs/full-accuracy-evaluation.md)和[压测数据准备](docs/performance-testing.md#压测数据准备)整理两个本地目录。精度目录下应直接看到 `ceval-exam/` 等七项数据，压测目录下应有 `sharegpt/sharegpt.json` 和 `instructcoder/train.json`。HalluQA 和 FollowBench 由基础镜像提供。fat 构建从只读输入按固定官方清单打包并校验 CEval 的 156 个 CSV，并通过精度入口分别校验 FollowBench 中英文的六类数据。
 
 在项目根目录执行，路径换成实际宿主机目录。先从已有模型目录准备 tokenizer 构建上下文。脚本校验三个官方版本的 tokenizer、配置和模板 SHA-256，准备成功后才发布目录；镜像构建会再次校验转换后的全部文件；准备脚本从只读 GLM 配置生成兼容当前客户端的新文件，源快照只需读权限。当前固定版本分别为 DeepSeek `08c8657f02291e11b6f6b63e0e16014f8e748518`、Qwen `812d96e10a0dd82b69d749e68693698cf6c36daa`、GLM `46a050bec13002ad29ee795c16e61cf4fa3c4a9c`。
 
@@ -176,7 +214,7 @@ vi datasets.local.json
 
 | 逻辑名称 | 映射目标与内部结构 | 默认评测方式 |
 |---|---|---|
-| `ceval` | 根目录含 `dev/val/test/<科目>_<split>.csv` | val，5-shot，生成选项＋准确率 |
+| `ceval` | 根目录含 `dev/val/test/<科目>_<split>.csv` | 官方有答案的 test（12,342 题），5-shot，生成选项＋准确率。设 `options.ceval.split: val` 可评测 1,346 道验证题。新版官方数据修订了其中两题。复现旧版验证集成绩时，还需将 `dataset_map` 中的 `ceval` 指向当时使用的 CSV 数据目录。旧版无答案 CSV 需按[数据准备说明](docs/full-accuracy-evaluation.md#c-eval)更新 |
 | `logiqa-zh` | 原版 LogiQA 目录，含 `zh_train.txt`、`zh_eval.txt`、`zh_test.txt` | 中文 v1 test，0-shot，只接受单个 A/B/C/D；不是 PPL 评测 |
 | `mathbench` | MathBench 2024 `mathbench_v1` 根目录，内含 `college/`、`high/` 等子目录及 JSONL | 中英文；选择题 CoT＋四次循环评测，填空题使用上游示例 |
 | `cmrc2018` | 有答案的 SQuAD 格式 dev JSON 文件 | 0-shot；官方 v5 中文 EM、F1 |
@@ -265,10 +303,10 @@ vi suite.local.json
 
 - 正式运行中，单题生成或裁判抛错会记录失败序号，然后继续下一题，包括 401、403、配额耗尽、无效响应和未知异常。鉴权或配额错误不会对同一题反复重试；下一题仍会独立尝试。普通 429 限流保留既有退避重试。
 - 有缺题时，子集指标和 summary.json 的指标行标记 score_status=partial，子集计数在 metrics.json 和汇总行的 subset_coverage。每条汇总指标自己的 scored、expected 和 coverage 对应实际计分分母、计划数量和两者之比；单位 unit 为 samples、MathBench 的 questions 或 FollowBench 的 groups。MathBench 轮换选择题只对完整四轮的原题出分：acc_4 和 prior 按轮换回答计，acc_1、more、perf、vote 按原题计。generated 仍记录所有成功请求。score_status 表示所属子集是否完整。HalluQA 独立评分退出码 3 表示已产出部分分。完整覆盖的指标标记 complete。缺失样本不按零分计；没有可评分数据时不生成该项指标。FollowBench 按完整的五级约束组计算。启用 continue_on_error 时，若类别错误日志无法写入，终端会输出诊断并继续处理后续类别。部分分随失败状态一并归档，运行退出非零。某个子集在准备、执行或评分阶段失败会继续下一子集；数据集路径缺失、符号链接循环、准备失败或评分子进程失败时会继续其他数据集。已完成子集的指标保存在汇总中。设为 `false` 时，首个失败关闭本批次，后续首次发送和重试均须经过同一准入检查；关闭前已获准的尝试可以结束。
-- 评分格式另有重试。HalluQA 每题最多调用裁判 5 轮，每轮用一个请求取 5 票，叠加传输重试后最多 15 次 HTTP 请求。HalluQA 按实际返回的票统计，超过两票“是”判为幻觉。五轮后票值仍无效时将该题记为 `Invalid_Judge`，保留在总分分母中，并在评分目录的 `run.json` 记录 `invalid_judge_count`。FollowBench 按发布方对应语言的解析器判票，保留裁判原文；仅当官方解析器返回无效标记时才重试，最多 3 轮。列表使用安全的字面量解析。FinSafetyBench 对空字符串回答按官方流程记录 `eval_error` 并跳过裁判。空回答计入 ASR 分母；评分均值和 `scored` 仅统计有评分的样本，全组无评分时省略均值。FinSafetyBench 对每份裁判文本直接采用发布方评分器：按官方规则处理思考段后取首个 `[[整数]]`，分值限制在 1 到 10，未匹配时记 1 分。非法 UTF-8 直接记为单题失败。
+- 评分格式另有重试。旧客户端的 HalluQA 每题最多调用裁判 5 轮，每轮用一个请求取 5 票，叠加传输重试后最多 15 次 HTTP 请求。HalluQA 按实际返回的票统计，超过两票“是”判为幻觉。五轮后票值仍无效时将该题记为 `Invalid_Judge`，保留在总分分母中，并在评分目录的 `run.json` 记录 `invalid_judge_count`。FollowBench 按发布方对应语言的解析器判票，保留裁判原文；仅当官方解析器返回无效标记时才重试，最多 3 轮。列表使用安全的字面量解析。FinSafetyBench 对空字符串回答按官方流程记录 `eval_error` 并跳过裁判。空回答计入 ASR 分母；评分均值和 `scored` 仅统计有评分的样本，全组无评分时省略均值。FinSafetyBench 对每份裁判文本直接采用发布方评分器：按官方规则处理思考段后取首个 `[[整数]]`，分值限制在 1 到 10，未匹配时记 1 分。非法 UTF-8 直接记为单题失败。
 - 单题失败记录含从零开始的 `ordinal` 和 `error_type`；异常详情中的不可编码字符按转义文本保存。已分类的裁判错误另有 `reason` 和可用的 `http_status`。首个失败可在对应批次的 `*.failure.json` 查看。裁判覆盖不全时保留成功记录，数据集标记失败，不发布该数据集的完整分数，整次运行返回非零。局部文件写入失败会标记对应任务失败。全局配置无效、根运行日志无法写入或收到中断信号时会终止。独立入口的 `--validate-only` 始终严格校验且不发请求。
 
-查看本次运行的退出码和本地运行目录中的 `summary.json`。成功退出码为 0，数据集失败或结果写入失败为 1，Ctrl-C 为 130，SIGTERM 为 143。中断时保留已经写入 `metrics.partial.json` 的子集成绩，尚未开始的数据集标记为 `not_run`。如果磁盘已满导致最终汇总无法更新，以退出码和标准错误为准，磁盘上的汇总可能仍显示运行中。
+查看本次运行的退出码和本地运行目录中的 `summary.json`。成功退出码为 0，数据集失败或结果写入失败为 1，Ctrl-C 为 130，SIGTERM 为 143。统一入口以首次收到的信号决定退出码。临时目录清理失败仍按中断归档。清理错误和根摘要读写错误在收尾后通过标准错误报告，摘要错误包含文件路径。诊断输出合计最多等待 1 秒，日志管道停读时末尾诊断可能丢失，退出码仍由首次信号决定。它等待当前阶段子进程退出并提交根摘要，期间再次收到 SIGINT 或 SIGTERM 也会完成收尾。根摘要的终态以原子替换为准：提交前中断写入 `interrupted`，保留已有子进程退出结果；提交后中断保留已发布终态。中断时保留已经写入 `metrics.partial.json` 的子集成绩，尚未开始的数据集标记为 `not_run`。精度运行以 `summary.json` 的原子替换提交终态。运行日志登记后，即使首次摘要写入期间收到中断信号，也会写出 `interrupted` 摘要。验证模式先写 `validation.json`，再提交 `validated`。在失败收尾或验证期间收到信号，终态提交前记录为 `interrupted`，提交后保留已发布的终态及其错误和成绩。如果磁盘已满导致最终汇总无法更新，以退出码和标准错误为准，磁盘上的汇总可能仍显示运行中。
 
 ## 在容器内校验和运行精度 JSON
 

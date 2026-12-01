@@ -20,7 +20,7 @@ from uuid import uuid4
 import yaml
 
 from run_inputs import check_output, create_private_directory, diagnostic, require_local_output, write_console
-from run_journal import atomic_json
+from run_journal import atomic_json, compact_accuracy_results
 
 PROJECT = Path(__file__).resolve().parents[1]
 STAGES = ('all', 'connectivity', 'scan', 'overload', 'soak', 'single')
@@ -286,14 +286,43 @@ def invoke(command, env, *, launch=nullcontext):
         raise
 
 
+def archive_accuracy(child_path, state):
+    phase = state['phases']['accuracy']
+    selected = state['accuracy_results'].keys()
+    try:
+        child = json.loads(child_path.read_bytes())
+        results = compact_accuracy_results(selected, child)
+        child_status = child['overall_status']
+        state['accuracy_results'] = results
+        if phase == 'complete' and (child_status != 'complete' or
+                any(item['status'] != 'complete' for item in results.values())):
+            error = 'worker exited successfully with incomplete results'
+        else:
+            if phase == 'running' and child_status in ('complete', 'failed', 'interrupted'):
+                state['phases']['accuracy'] = child_status
+            state.pop('accuracy_archive_error', None)
+            return
+    except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
+        error = f'{type(exc).__name__}: {exc}'
+        state['accuracy_results'] = {name: dict(status='unavailable', scores=[]) for name in selected}
+    state['accuracy_archive_error'] = f'{child_path}: {error}'
+    if state['overall_status'] == 'complete':
+        state['overall_status'] = 'failed'
+
+
 @contextmanager
 def root_summary(path, state, interrupts):
-    def stop(status):
-        state['overall_status'] = status
+    def publish():
+        if 'accuracy_results' in state and state['phases']['accuracy'] != 'not_started':
+            archive_accuracy(path.parent/'accuracy'/'summary.json', state)
         for phase, current in state['phases'].items():
             if current == 'running':
-                state['phases'][phase] = status
+                state['phases'][phase] = state['overall_status']
         atomic_json(path, state)
+
+    def stop(status):
+        state['overall_status'] = status
+        publish()
 
     def terminal_published():
         try:
@@ -311,7 +340,7 @@ def root_summary(path, state, interrupts):
             if not isinstance(exc, KeyboardInterrupt):
                 stop('failed')
             raise
-        atomic_json(path, state)
+        publish()
     except KeyboardInterrupt as interruption:
         # The signal may have arrived on either side of the final atomic replace.
         try:
@@ -398,25 +427,14 @@ def execute(args, *, run_phase=None, interrupts=None):
                     cmd += ['--input-plan', str(root/'accuracy-input-plan.json')]
                 state['phases'][name] = 'running'
                 atomic_json(summary_path, state)
-                try:
-                    code = run_phase(cmd, env)
-                finally:
-                    if name == 'accuracy':
-                        child_summary = root/'accuracy'/'summary.json'
-                        try:
-                            child = json.loads(child_summary.read_bytes())
-                            state['accuracy_results'] = child['accuracy_results']
-                        except FileNotFoundError:
-                            pass  # The child can stop before its first checkpoint.
-                        except (OSError, ValueError, KeyError, TypeError) as exc:
-                            diagnostic(f'Could not read accuracy results from {child_summary}: {exc}')
+                code = run_phase(cmd, env)
                 status = 'complete' if code == 0 else 'interrupted' if code in (130,143,-2,-15) else 'failed'
                 state['phases'][name] = status
                 if code:
                     state['overall_status'] = status
                     return code if code > 0 else 128-code
         state['overall_status'] = 'complete'
-        return 0
+    return int(state['overall_status'] != 'complete')
 
 
 def main(*, exit_on_interrupt=False):

@@ -62,6 +62,57 @@ signal.pause()
                 self.assertEqual(report['overall_status'], 'interrupted')
                 self.assertEqual(report['phases'], {'accuracy': 'interrupted'})
 
+    def test_archive_accuracy_journal_at_exit(self):
+        for case in ('legacy', 'missing', 'corrupt', 'interrupted_read', 'failed', 'inconsistent'):
+            with self.subTest(case=case), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                data = root/'data'
+                data.mkdir()
+                mapping = root/'map.json'
+                mapping.write_text(json.dumps(dict(version=1, datasets={'ceval': str(data)})))
+                config = root/'config'
+                config.write_text(json.dumps(dict(model=self.model, execution=dict(
+                    accuracy=dict(datasets=['ceval'], dataset_map=str(mapping))))))
+
+                def worker(cmd, env):
+                    folder = next((root/'out').iterdir())/'accuracy'
+                    folder.mkdir()
+                    status = 'failed' if case in ('failed', 'inconsistent') else 'complete'
+                    if case == 'corrupt':
+                        (folder/'summary.json').write_text('{')
+                    elif case != 'missing':
+                        rows = [['OpenCompass', 'ceval/A', 'accuracy', 75, 'A/metrics.json']]
+                        (folder/'summary.json').write_text(json.dumps(dict(overall_status=status,
+                            status=dict(ceval=status), metrics=rows)))
+                    return 1 if case == 'failed' else 0
+
+                read = Path.read_bytes
+                interrupted = False
+                def read_journal(path):
+                    nonlocal interrupted
+                    if path.parent.name == 'accuracy' and case == 'interrupted_read' and not interrupted:
+                        interrupted = True
+                        raise KeyboardInterrupt
+                    return read(path)
+
+                args = argparse.Namespace(output=root/'out', config=config)
+                with patch.object(Path, 'read_bytes', read_journal):
+                    if case == 'interrupted_read':
+                        with self.assertRaises(KeyboardInterrupt):
+                            suite.execute(args, run_phase=worker)
+                    else:
+                        self.assertEqual(suite.execute(args, run_phase=worker), int(case != 'legacy'))
+                report = json.loads(next(args.output.glob('*/summary.json')).read_text())
+                overall = {'legacy': 'complete', 'interrupted_read': 'interrupted'}.get(case, 'failed')
+                self.assertEqual(report['overall_status'], overall)
+                self.assertEqual(report['phases']['accuracy'], 'failed' if case == 'failed' else 'complete')
+                result = report['accuracy_results']['ceval']
+                if case in ('missing', 'corrupt'):
+                    self.assertEqual(result, dict(status='unavailable', scores=[]))
+                else:
+                    self.assertEqual(result['scores'], [dict(subset='A', metric='accuracy', value=75)])
+                self.assertEqual('accuracy_archive_error' in report, case in ('missing', 'corrupt', 'inconsistent'))
+
     def test_stop_during_worker_launch_reaps_the_returned_process(self):
         interrupts = suite.RunInterrupts()
         worker = Mock()
@@ -91,7 +142,14 @@ def publish(source, target):
     if hit and timing == 'after':
         signal.raise_signal(signal.SIGTERM)
     return saved
-with patch.object(Path, 'replace', publish), patch.object(run_unified, 'invoke', return_value=int(result)):
+def worker(cmd, env, **kwargs):
+    folder = Path(cmd[cmd.index('--output')+1])/cmd[cmd.index('--group-id')+1]/'accuracy'
+    folder.mkdir()
+    selected = json.loads(Path(cmd[cmd.index('--input-plan')+1]).read_text())
+    status = 'failed' if int(result) else 'complete'
+    (folder/'summary.json').write_text(json.dumps(dict(overall_status=status, status=dict.fromkeys(selected, status), metrics=[])))
+    return int(result)
+with patch.object(Path, 'replace', publish), patch.object(run_unified, 'invoke', worker):
     sys.exit(run_unified.main())
 """
         for boundary, result in [('running', 0), ('complete', 0), ('failed', 1)]:
@@ -688,6 +746,10 @@ with patch.object(tempfile.TemporaryDirectory, 'cleanup', cleanup), patch.object
                     path = Path(data['dataset_map'])
                     self.assertEqual(path.parent.name, cmd[cmd.index('--group-id')+1])
                     self.assertEqual(read_mapping(path), {'ceval':a})
+                    folder = path.parent/'accuracy'
+                    folder.mkdir()
+                    (folder/'summary.json').write_text(json.dumps(dict(overall_status='complete',
+                        status=dict(ceval='complete'), metrics=[])))
                 return 0
             with patch.object(suite, 'inspect_performance', return_value=dict(inputs=[], public_flags=[])), patch('compass_runner.load_configs'), patch.object(suite,'invoke',side_effect=invoke):
                 self.assertEqual(suite.execute(argparse.Namespace(output=root/'out', config=config)), 0)

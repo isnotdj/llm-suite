@@ -7,7 +7,7 @@ import sys
 from uuid import uuid4
 from datetime import datetime, timezone
 
-from evaluation_contracts import IncompleteSubsets, metric_row
+from evaluation_contracts import IncompleteSubsets, METRIC_FIELDS, checked_score, metric_coverage, metric_row
 from run_inputs import diagnostic
 
 
@@ -62,6 +62,38 @@ class JournalWriteError(OSError):
     """A shared run checkpoint could not be committed."""
 
 
+def compact_accuracy_results(selected, journal):
+    """Project the journal's status and metric rows, including older positional rows."""
+    states, rows = journal['status'], journal['metrics']
+    if not isinstance(states, dict) or not isinstance(rows, list):
+        raise ValueError('Invalid accuracy status or metrics')
+    results = {name: dict(status=states[name], scores=[]) for name in selected}
+    if not all(isinstance(item['status'], str) for item in results.values()):
+        raise ValueError('Invalid accuracy dataset status')
+    for row in rows:
+        if isinstance(row, list):
+            row = dict(zip(METRIC_FIELDS, row))
+        if not isinstance(row, dict):
+            raise ValueError('Invalid accuracy metric row')
+        dataset = row['dataset']
+        if not isinstance(dataset, str) or not dataset:
+            raise ValueError('Invalid accuracy dataset name')
+        name = row.get('run_dataset') or dataset.partition('/')[0]
+        if not isinstance(row['metric'], str) or type(row['value']) not in (int, float):
+            raise ValueError('Invalid accuracy metric name or value')
+        checked_score(name, row['metric'], row['value'])
+        score = dict(subset=dataset.removeprefix(name + '/'), metric=row['metric'], value=row['value'])
+        if 'score_status' in row:
+            if row['score_status'] not in ('partial', 'complete'):
+                raise ValueError('Invalid score_status')
+            score['score_status'] = row['score_status']
+        if 'scored' in row or 'expected' in row:
+            counts = metric_coverage(row['scored'], row['expected'], row.get('unit', 'samples'))
+            score.update({key: counts[key] for key in ('scored', 'expected', 'unit')})
+        results[name]['scores'].append(score)
+    return results
+
+
 class RunJournal:
     def __init__(self, root, selected, available):
         self.root = root
@@ -74,13 +106,7 @@ class RunJournal:
             status={n:('pending' if n in selected else 'skipped') for n in available},metrics=[])
 
     def flush(self):
-        results = {name: dict(status=self.data['status'][name], scores=[]) for name in self.selected}
-        for row in self.data['metrics']:
-            name = row['run_dataset']
-            score = dict(subset=row['dataset'].removeprefix(name + '/'), metric=row['metric'], value=row['value'])
-            score.update({key: row[key] for key in ('score_status', 'scored', 'expected', 'unit') if key in row})
-            results[name]['scores'].append(score)
-        self.data['accuracy_results'] = results
+        self.data['accuracy_results'] = compact_accuracy_results(self.selected, self.data)
         self.data['updated_at'] = datetime.now(timezone.utc).isoformat()
         self.write('summary.json', self.data)
         self._summary_published = True

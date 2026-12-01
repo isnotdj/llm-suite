@@ -122,7 +122,7 @@ HalluQA 裁判运行中收到 Ctrl-C 或 SIGTERM 时，父进程先停止并回�
 
 终端会打印新建的运行目录，其路径位于容器内 `/outputs/accuracy-full/`，对应宿主机挂载到 `/outputs` 的本地磁盘目录。保留完整运行目录：
 
-- `summary.json` 的 `accuracy_results` 按所选数据集列出 `status` 和 `scores`。每条分数包含 `subset`、`metric`、`value`，有计分证据时同时列出 `score_status`、`scored`、`expected` 和 `unit`。原始指标行及评分协议保存在 `metrics`。
+- `summary.json` 的 `accuracy_results` 按所选数据集列出 `status` 和 `scores`。每条分数包含 `subset`、`metric`、`value`，有计分证据时同时列出 `score_status`、`scored`、`expected` 和 `unit`。原始指标行及评分协议保存在 `metrics`。统一入口根据精度阶段已落盘的 `status` 和 `metrics` 汇总成绩。阶段退出状态记在 `phases.accuracy`；归档出错时根摘要记录 `accuracy_archive_error`，无法读取的成绩标为 `unavailable`。
 - 各子集下的 `samples.jsonl`：提示词、参考答案和模型输出。
 - 各子集下的 `metrics.json`：该子集指标。
 - 失败时查看相应数据集目录的 `error.txt`，以及 `summary.json` 的 `errors`。

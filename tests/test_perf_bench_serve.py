@@ -62,7 +62,7 @@ def register(parser):
 
 class NativeBenchmarkTests(unittest.TestCase):
     def setUp(self):
-        self.enterContext(patch.dict(sys.modules, {'vllm.utils': SimpleNamespace(FlexibleArgumentParser=argparse.ArgumentParser)}))
+        self.enterContext(patch.dict(sys.modules, {'vllm.utils.argparse_utils': SimpleNamespace(FlexibleArgumentParser=argparse.ArgumentParser)}))
     def test_archive_error_survives_diagnostic_pipe_failure(self):
         from contextlib import redirect_stderr
         from run_perf import _run
@@ -155,7 +155,7 @@ class NativeBenchmarkTests(unittest.TestCase):
             dict(bench=['--model', 'mock', '--header=X-Route=blue', 'X-Key=' + secret]),
             dict(vllm_bench_serve=dict(model='mock', max_concurrency=secret)),
         ]
-        with patch.dict(sys.modules, {'vllm.benchmarks': benchmarks}), patch('perf_bench_serve.version', return_value='0.11.0'):
+        with patch.dict(sys.modules, {'vllm.benchmarks': benchmarks}), patch('perf_bench_serve.version', return_value='0.34.0'):
             for config in cases:
                 with self.subTest(config=list(config)), tempfile.TemporaryDirectory() as tmp:
                     root = Path(tmp)
@@ -210,7 +210,7 @@ class NativeBenchmarkTests(unittest.TestCase):
         benchmarks = ModuleType('vllm.benchmarks')
         benchmarks.serve = SimpleNamespace(add_cli_args=register_single)
         with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, {'vllm.benchmarks': benchmarks}), \
-                patch('perf_bench_serve.version', return_value='0.11.0'):
+                patch('perf_bench_serve.version', return_value='0.34.0'):
             previous = Path(tmp).resolve()/'previous'/'perf'
             current = previous.parents[1]/'current'/'perf'
             previous.mkdir(parents=True)
@@ -253,7 +253,7 @@ class NativeBenchmarkTests(unittest.TestCase):
         benchmarks.serve = SimpleNamespace(add_cli_args=register)
         root_url = 'https://[::1]:8443/gateway'
         with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, {'vllm.benchmarks': benchmarks}), \
-                patch('perf_bench_serve.version', return_value='0.11.0'):
+                patch('perf_bench_serve.version', return_value='0.34.0'):
             for base, seed, error in (
                     (root_url, 0, None), (root_url, 2**32 - 1, None),
                     (root_url, -1, '--seed'), (root_url, 2**32, '--seed'),
@@ -275,7 +275,7 @@ class NativeBenchmarkTests(unittest.TestCase):
         benchmarks = ModuleType('vllm.benchmarks')
         benchmarks.serve = SimpleNamespace(add_cli_args=register)
         with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, {'vllm.benchmarks': benchmarks}), \
-                patch('perf_bench_serve.version', return_value='0.11.0'):
+                patch('perf_bench_serve.version', return_value='0.34.0'):
             for backend, endpoint, cap, error in (
                     ('openai-chat', '/chat/completions', 0, 'positive integer'),
                     ('openai-chat', '/chat/completions', -1, 'positive integer'),
@@ -307,7 +307,7 @@ class NativeBenchmarkTests(unittest.TestCase):
         benchmarks = ModuleType('vllm.benchmarks')
         benchmarks.serve = SimpleNamespace(add_cli_args=register)
         with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, {'vllm.benchmarks': benchmarks}), \
-                patch('perf_bench_serve.version', return_value='0.11.0'):
+                patch('perf_bench_serve.version', return_value='0.34.0'):
             for flag, valid in (('request-rate', ['0.5', 'inf']), ('burstiness', ['0.5'])):
                 invalid = ['nan', '0', '-1', '-inf']
                 if flag == 'burstiness':
@@ -341,7 +341,7 @@ class NativeBenchmarkTests(unittest.TestCase):
             ('random', '/embeddings', 1, ['e2el:1'], 'goodput'),
         ]
         with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, {
-                'vllm.benchmarks': SimpleNamespace(serve=serve)}), patch('perf_bench_serve.version', return_value='0.11.0'):
+                'vllm.benchmarks': SimpleNamespace(serve=serve)}), patch('perf_bench_serve.version', return_value='0.34.0'):
             for dataset, endpoint, size, goodput, error in cases:
                 opts = dict(model='mock', dataset_name=dataset, base_url='http://localhost/gateway/v1',
                             endpoint=endpoint, random_batch_size=size)
@@ -379,7 +379,7 @@ class NativeBenchmarkTests(unittest.TestCase):
             (embed, None),
         ]
         with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, {
-                'vllm.benchmarks': SimpleNamespace(serve=serve)}), patch('perf_bench_serve.version', return_value='0.11.0'):
+                'vllm.benchmarks': SimpleNamespace(serve=serve)}), patch('perf_bench_serve.version', return_value='0.34.0'):
             for options, error in cases:
                 opts = dict(options, model='mock')
                 argv = [f'--{k.replace("_", "-")}={v}' for k, v in opts.items()]
@@ -402,7 +402,7 @@ class NativeBenchmarkTests(unittest.TestCase):
         benchmarks = ModuleType('vllm.benchmarks')
         benchmarks.serve = SimpleNamespace(add_cli_args=register)
         with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, {'vllm.benchmarks': benchmarks}), \
-                patch('perf_bench_serve.version', return_value='0.11.0'):
+                patch('perf_bench_serve.version', return_value='0.34.0'):
             for suffix in ('?api-version=1', '#fragment', '?', '#'):
                 endpoint = '/v1/chat/completions' + suffix
                 for raw in ({'vllm_bench_serve': dict(model='mock', endpoint=endpoint)},
@@ -438,7 +438,7 @@ class NativeBenchmarkTests(unittest.TestCase):
 
         serve.main = benchmark
         with tempfile.TemporaryDirectory() as folder, patch.dict(sys.modules, {'vllm.benchmarks': benchmarks}), \
-                patch('perf_bench_serve.version', return_value='0.11.0'):
+                patch('perf_bench_serve.version', return_value='0.34.0'):
             root = Path(folder)
             config = root / 'perf.json'
             config.write_text(json.dumps({'vllm_bench_serve': {
@@ -522,7 +522,7 @@ class NativeBenchmarkTests(unittest.TestCase):
                 if case == 'single_export':
                     config.write_text(json.dumps({'bench':['--model','fixture','--save-result',
                         '--result-dir','metrics','--result-filename','result.json']}))
-                with patch.dict(sys.modules, {'vllm.benchmarks':benchmarks}), patch('perf_bench_serve.version',return_value='0.11.0'):
+                with patch.dict(sys.modules, {'vllm.benchmarks':benchmarks}), patch('perf_bench_serve.version',return_value='0.34.0'):
                     self.assertEqual(main(['--config',str(config),'--output',str(root/'run')]),code)
                 out = next((root/'run').iterdir())
                 summary = json.loads((out/'summary.json').read_text())
@@ -564,7 +564,7 @@ class NativeBenchmarkTests(unittest.TestCase):
         serve = ModuleType('serve')
         benchmarks.serve = serve
         serve.add_cli_args = register
-        with tempfile.TemporaryDirectory() as directory, patch.dict(sys.modules,{'vllm.benchmarks':benchmarks}), patch('perf_bench_serve.version',return_value='0.11.0'):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(sys.modules,{'vllm.benchmarks':benchmarks}), patch('perf_bench_serve.version',return_value='0.34.0'):
             root = Path(directory)
             config = root/'launch.json'
             for i,(dest,filename) in enumerate(((str(root),config.name),('../',config.name),('nested',str(config)),('nested','../../launch.json'))):

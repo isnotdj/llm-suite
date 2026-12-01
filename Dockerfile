@@ -1,6 +1,6 @@
-FROM vllm/vllm-openai:v0.11.0 AS native-bench
+FROM vllm/vllm-openai:v0.34.0 AS native-bench
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
-RUN python3 -m pip install --no-cache-dir 'vllm[bench,audio]==0.11.0' 'torchcodec==0.7.0' 'ijson==3.4.0' 'aiohttp>=3.12,<4'
+RUN python3 -m pip install --no-cache-dir 'vllm[bench,audio]==0.34.0' 'torchcodec==0.14.0'
 COPY scripts/ /opt/evaluation/scripts/
 COPY perf.example.json perf.native.example.json /opt/evaluation/
 RUN --network=none --mount=type=tmpfs,target=/tmp HF_HOME=/tmp/hf XDG_CACHE_HOME=/tmp/cache HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 python3 /opt/evaluation/scripts/check_audio_bench.py
@@ -87,18 +87,18 @@ CMD ["bash"]
 
 # Build the native venv on the same OS and Python, independently of suite sources.
 FROM evaluation-deps AS native-client-deps
-RUN /usr/bin/python3.12 -m venv /opt/native-bench \
-    && /opt/native-bench/bin/python -m pip install --no-cache-dir --index-url "${TORCH_INDEX_URL}" 'torch==2.8.0+cpu' 'torchvision==0.23.0+cpu' 'torchaudio==2.8.0+cpu' \
-    && /opt/native-bench/bin/python -m pip install --no-cache-dir 'setuptools>=77.0.3,<80' 'setuptools-scm>=8' wheel 'packaging>=24.2'
-# The upstream device-free build includes the official remote benchmark client.
-ARG VLLM_SDIST=https://files.pythonhosted.org/packages/82/5a/36d2351206f4d8d871b10780f874d03957985e08298d430cc837723e07af/vllm-0.11.0.tar.gz#sha256=f435a64c24e9c4178d657a76f8edd8548ddc444012f7d06a9f79ac3a6392bfae
-RUN VLLM_TARGET_DEVICE=empty /opt/native-bench/bin/python -m pip install --no-cache-dir --no-build-isolation "vllm[bench] @ ${VLLM_SDIST}" 'transformers==4.57.1' 'ijson==3.4.0' 'aiohttp>=3.12,<4' \
-    && /opt/native-bench/bin/python -m pip check
-
-# Keep the audio extra separate so an existing CPU vLLM build can be reused.
-RUN /opt/native-bench/bin/python -m pip install --no-cache-dir 'vllm[audio]==0.11.0' \
-    && /opt/native-bench/bin/python -m pip install --no-cache-dir --index-url "${TORCH_INDEX_URL}" 'torchcodec==0.7.0' \
-    && /opt/native-bench/bin/python -m pip check
+# Upstream CPU wheels match Ubuntu 24.04 (glibc 2.39).
+RUN case "$(uname -m)" in \
+        x86_64) digest=47fc0adfbbb00168d5a755b08a4b5fbde7e180c91c0a065221e7a253b8bbb5ff ;; \
+        aarch64) digest=2621c0e1f231b09bd225f316447ad87ad9a857e582c08ed7f5cf735a3084225d ;; \
+        *) exit 1 ;; \
+    esac \
+    && /usr/bin/python3.12 -m venv /opt/native-bench \
+    && /opt/native-bench/bin/pip install --no-cache-dir --index-url "${TORCH_INDEX_URL}" \
+        'torch==2.14.0+cpu' 'torchvision==0.29.2+cpu' 'torchaudio==2.11.1+cpu' 'torchcodec==0.17.0+cpu' \
+    && /opt/native-bench/bin/pip install --no-cache-dir \
+        "vllm[bench,audio] @ https://github.com/vllm-project/vllm/releases/download/v0.34.0/vllm-0.34.0%2Bcpu-cp38-abi3-manylinux_2_39_$(uname -m).whl#sha256=${digest}" \
+    && /opt/native-bench/bin/pip check
 
 FROM evaluation-deps AS accuracy
 # CPU-only dependencies for rebuilding historical performance reports.

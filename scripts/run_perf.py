@@ -97,7 +97,7 @@ def _run(args,root,interrupted,raw):
         failure_message = None
         try:
             if 'vllm_bench_serve' not in raw:
-                raise ValueError('Live benchmarks now require official vLLM 0.11.0. Migrate to perf.example.json and the native-bench image; use --report-only for historical runs.')
+                raise ValueError('Live benchmarks now require official vLLM 0.34.0. Migrate to perf.example.json and the native-bench image; use --report-only for historical runs.')
             summary = dict(mode='vllm_bench_serve', overall_status='preparing', errors=[])
             if 'profiles' in raw:
                 from perf_native_stages import run_stages

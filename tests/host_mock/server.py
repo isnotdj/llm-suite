@@ -9,17 +9,26 @@ from transformers import AutoTokenizer
 app = FastAPI()
 tokenizer = AutoTokenizer.from_pretrained(os.environ['MOCK_TOKENIZER'], local_files_only=True)
 slot = asyncio.Semaphore(1)
-stats = dict(requests=0, active=0, peak_active=0, waiting=0, peak_waiting=0)
+stats = dict(requests=0, routed=0, tokenize_routed=0, active=0, peak_active=0, waiting=0, peak_waiting=0)
 
 @app.get('/health')
 async def health():
     return dict(status='ok', **stats)
+
+@app.post('/tokenize')
+async def tokenize(request: Request):
+    if request.headers.get('X-Test-Route') == 'single':
+        stats['tokenize_routed'] += 1
+    data = await request.json()
+    return {'tokens': tokenizer.encode(data['prompt'], add_special_tokens=False)}
 
 @app.post('/v1/chat/completions')
 async def completion(request: Request):
     body = await request.json()
     mode = body.get('mock_mode', 'normal')
     stats['requests'] += 1
+    if request.headers.get('X-Test-Route') == 'single':
+        stats['routed'] += 1
     if mode in ('429', '503'):
         return JSONResponse({'error': {'message': 'injected failure'}}, status_code=int(mode))
     prompt = len(tokenizer.apply_chat_template(body['messages'], tokenize=True, add_generation_prompt=True))

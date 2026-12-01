@@ -65,16 +65,8 @@ def main():
         fields = ('completed', 'generated_texts', 'output_lens')
         if len(uploads) != 2 or any(saved.get(k) != baseline[k] for k in fields):
             raise RuntimeError(f'Offline ASR results differ from native vLLM (uploads={len(uploads)})')
-        if baseline['completed'] == 1:
-            if code or saved['generated_texts'] != ['hello']:
-                raise RuntimeError('Offline ASR did not return the mock transcription')
-        else:
-            # v0.11.0 attempts to decode an already decoded SSE message.
-            for result in (baseline, saved):
-                if len(result['errors']) != 1 or "'str' object has no attribute 'decode'" not in result['errors'][0]:
-                    raise RuntimeError(f"Unexpected ASR failure: {result['errors']}")
-            if code != 1:
-                raise RuntimeError('Failed ASR request did not fail suite traffic acceptance')
+        if baseline['completed'] != 1 or code or saved['generated_texts'] != ['hello']:
+            raise RuntimeError('Offline ASR did not return the mock transcription')
 
 
 if __name__ == '__main__':

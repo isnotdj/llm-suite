@@ -303,7 +303,7 @@ with patch.object(tempfile.TemporaryDirectory, 'cleanup', cleanup), patch.object
             register(parser)
             parser.add_argument('--tokenizer')
 
-        modules = {'vllm.utils': SimpleNamespace(FlexibleArgumentParser=argparse.ArgumentParser),
+        modules = {'vllm.utils.argparse_utils': SimpleNamespace(FlexibleArgumentParser=argparse.ArgumentParser),
                    'vllm.benchmarks': SimpleNamespace(serve=SimpleNamespace(add_cli_args=add_cli_args))}
         with TemporaryDirectory() as tmp, patch.dict(sys.modules, modules), patch.object(
                 suite, 'inspect_performance', side_effect=inspect_workloads):

@@ -18,7 +18,7 @@ from test_perf_bench_serve import MockSession, register
 
 class NativeStages(unittest.TestCase):
     def setUp(self):
-        self.enterContext(patch.dict(sys.modules, {'vllm.utils': SimpleNamespace(FlexibleArgumentParser=argparse.ArgumentParser)}))
+        self.enterContext(patch.dict(sys.modules, {'vllm.utils.argparse_utils': SimpleNamespace(FlexibleArgumentParser=argparse.ArgumentParser)}))
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
@@ -85,7 +85,7 @@ class NativeStages(unittest.TestCase):
         benchmarks = ModuleType('vllm.benchmarks')
         benchmarks.serve = serve
         self.enterContext(patch.dict(sys.modules, {'vllm.benchmarks':benchmarks}))
-        self.enterContext(patch('perf_bench_serve.version', return_value='0.11.0'))
+        self.enterContext(patch('perf_bench_serve.version', return_value='0.34.0'))
 
     def output(self):
         return next((self.root/'out').iterdir())

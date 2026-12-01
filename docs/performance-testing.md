@@ -6,7 +6,7 @@
 
 ## 用 JSON 发起独立压测
 
-下面的命令均在已启动的容器内执行。镜像提供 vLLM 0.11.0 官方客户端。把与服务匹配的 ModelScope tokenizer 目录和可选数据集只读挂载在 `/nas`，将本地结果盘挂载到 `/outputs`。[宿主机部署](../README.md#宿主机部署)
+下面的命令均在已启动的容器内执行。镜像提供 vLLM 0.34.0 官方客户端。把与服务匹配的 ModelScope tokenizer 目录和可选数据集只读挂载在 `/nas`，将本地结果盘挂载到 `/outputs`。[宿主机部署](../README.md#宿主机部署)
 
 **四阶段压测。** 首次使用时，复制镜像里的示例到可写目录，编辑 `vllm_bench_serve` 的 `model`、`tokenizer`、`base_url` 和 `endpoint`。例如 JSON 中使用 `http://target-server:8000` 搭配 `/v1/chat/completions`。需要鉴权时，在当前容器 shell 设置 `OPENAI_API_KEY`。
 
@@ -29,13 +29,13 @@ perf-suite --config /workspace/perf.native.json --output /outputs
 
 公共官方参数集中在顶层 `vllm_bench_serve`。profile 的 `header` 按名称逐项覆盖公共请求头，同名忽略大小写，其余继承。每个 `profiles[]` 有独立名字和可选的同名参数块，可覆盖数据集、种子、采样参数和长度。示例第一档随机输入 4096 tokens，官方输出长度参数 1536。实际输出受服务的 EOS 行为影响。真实数据按官方数据源的采样和长度规则配置，例如 ShareGPT 使用 `dataset_name: "sharegpt"` 和容器内的 `dataset_path`，同时移除随机数据专用参数。
 
-`--validate-only` 只做静态配置检查，包含各档官方参数、编排约束以及 `metadata` 的 `KEY=VALUE` 格式。所有档位合并公共参数后，先按最终 URL 和后端校验，再启动第一个档位。分阶段只接受生成请求；以 `/v1/embeddings` 结尾的 URL 使用单次模式。单次压测的 `--max-concurrency` 须为正整数，省略表示客户端不设并发上限。压测将最终服务地址的协议名转为小写并去掉末尾斜杠，模型请求和 profiler 共用该地址。`--endpoint` 填纯路径，例如 `/v1/chat/completions`。vLLM 0.11.0 压测遇到查询串或片段时会在预检报错。官方参数 `burstiness` 必须大于零，任一档配置无效都会在首次发流前报错。仅生成请求支持 `--goodput`，延迟阈值须为有限非负数（毫秒）。`--random-batch-size` 默认为 1，仅单次 random embeddings 压测可设为大于 1 的整数。百分位取值范围为 0 到 100（含两端）。官方默认百分位指标为 ttft,tpot,itl。embeddings 只计算 e2el，需显式选择 --percentile-metrics e2el 才会输出该项。单次升压需同时设置策略、起始和结束 RPS，满足 0 < 起始 RPS ≤ 结束 RPS；--request-rate 保持默认 inf。随机多模态数据集 `random-mm` 需要 `openai-chat` 后端。ShareGPT 需要配置本地 `dataset_path`，分阶段模式要求关闭 `trust_remote_code`。镜像构建使用同一检查。正式运行才固定输入、加载 tokenizer、抽取样本和连接 API。配置快照中的 `--metadata` 项会脱敏。vLLM 按官方行为将实际 metadata 写入原生结果和可选导出，请只传入可随结果共享的标签。
+`--validate-only` 只做静态配置检查，包含各档官方参数、编排约束以及 `metadata` 的 `KEY=VALUE` 格式。所有档位合并公共参数后，先按最终 URL 和后端校验，再启动第一个档位。分阶段只接受生成请求；以 `/v1/embeddings` 结尾的 URL 使用单次模式。单次压测的 `--max-concurrency` 须为正整数，省略表示客户端不设并发上限。压测将最终服务地址的协议名转为小写并去掉末尾斜杠，模型请求和 profiler 共用该地址。`--endpoint` 填纯路径，例如 `/v1/chat/completions`。vLLM 0.34.0 压测遇到查询串或片段时会在预检报错。官方参数 `burstiness` 必须大于零，任一档配置无效都会在首次发流前报错。仅生成请求支持 `--goodput`，延迟阈值须为有限非负数（毫秒）。`--random-batch-size` 默认为 1，仅单次 random embeddings 压测可设为大于 1 的整数。百分位取值范围为 0 到 100（含两端）。官方默认百分位指标为 ttft,tpot,itl。embeddings 默认输出 e2el。单次升压需同时设置策略、起始和结束 RPS，满足 0 < 起始 RPS ≤ 结束 RPS；--request-rate 保持默认 inf。随机多模态数据集 `random-mm` 需要 `openai-chat` 后端。ShareGPT 需要配置本地 `dataset_path`，分阶段模式要求关闭 `trust_remote_code`。镜像构建使用同一检查。正式运行才固定输入、加载 tokenizer、抽取样本和连接 API。配置快照中的 `--metadata` 项会脱敏。vLLM 按官方行为将实际 metadata 写入原生结果和可选导出，请只传入可随结果共享的标签。
 
-单次压测由 vLLM 执行就绪探测，`--ready-check-timeout-sec` 设为 0 可跳过。原生重试期限无法中断已经发出的 HTTP 请求。vLLM 0.11.0 的 embeddings 请求体使用 --model。音频接口使用 `openai-audio` 和 vLLM 0.11.0 支持的 HF ASR 数据集，纯文本 random 与音频接口的组合在预检时报错。客户端采样后会检查媒体内容，含图片或视频的 ShareGPT 样本需使用聊天接口；纯文本样本可用于 embeddings。报告中的 `dispatched` 统计通过同源校验、开始 HTTP 发送尝试的正式请求，重定向只计一次，本地组包失败计为 0。
+单次压测默认跳过就绪探测，可用 `--ready-check-timeout-sec` 指定正数秒数启用。原生重试期限无法中断已经发出的 HTTP 请求。vLLM 0.34.0 的 embeddings 请求体优先使用 --served-model-name，省略时使用 --model。音频接口使用 `openai-audio` 和 vLLM 0.34.0 支持的 HF ASR 数据集，纯文本 random 与音频接口的组合在预检时报错。客户端采样后会检查媒体内容，含图片或视频的 ShareGPT 样本需使用聊天接口；纯文本样本可用于 embeddings。报告中的 `dispatched` 统计通过同源校验、开始 HTTP 发送尝试的正式请求，重定向只计一次，本地组包失败计为 0。
 
-vLLM 0.11.0 原生后端负责发流、SSE 解析、成功判定和计时。例如，聊天接口返回 HTTP 200 空流时，原生客户端可计为成功。生成请求沿用数据集提供的请求 ID；random 使用 --request-id-prefix 加样本序号，各轮可重复。就绪探测没有自动生成的 ID。random 的 `--random-range-ratio` 须满足 `0 ≤ ratio < 1`，所有档位在首次发流前校验。
+vLLM 0.34.0 原生后端负责发流、SSE 解析、成功判定和计时。生成请求沿用数据集提供的请求 ID；random 使用 --request-id-prefix 加样本序号，各轮可重复。就绪探测没有自动生成的 ID。random 的 `--random-range-ratio` 须满足 `0 ≤ ratio < 1`，所有档位在首次发流前校验。
 
-压测镜像安装 vLLM 的音频依赖、TorchCodec 和 FFmpeg。构建时断网，用相同的本地 WAV 和 mock 服务对照原生客户端与套件的上传及结果。vLLM 0.11.0 会对已解码的 SSE 再次调用 decode，导致转写请求计为失败。
+压测镜像安装 vLLM 的音频依赖、TorchCodec 和 FFmpeg。构建时断网，用相同的本地 WAV 和 mock 服务对照原生客户端与套件的上传及结果。验证要求原生客户端与套件都成功返回转写文本。
 
 | 阶段 | 每个长度档的官方调用 |
 |---|---|
@@ -189,3 +189,5 @@ jq -c '.[] | {prompt: (.input + "\n\n" + .instruction + " Just output the code, 
           --dataset-name, custom, --dataset-path, /nas/perf-data/instructcoder-chat/prompts.jsonl,
           --custom-skip-chat-template, --custom-output-len, "128"]
 ```
+
+0.34.0 对 random 文本会先请求服务的 `/tokenize` 检查客户端与服务端的长度是否一致。服务不提供此路由时，上游打印警告并继续。多 worker 遇到需要随机补 token 的样本时按序回到主进程，短轮次的进程启动开销可能超过节省的采样时间。

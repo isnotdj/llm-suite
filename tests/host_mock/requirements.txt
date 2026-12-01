@@ -1,1 +1,1 @@
-vllm[bench]==0.11.0
+vllm[bench]==0.34.0

@@ -83,6 +83,19 @@ def main():
             with urllib.request.urlopen(base+'/health') as response:
                 stats = json.load(response)
             assert stats['requests'] == sum(measured), stats
+            # In 0.34 warmups also receive pbar, including when tqdm is disabled.
+            single = dict(config['vllm_bench_serve'], random_input_len=64, num_prompts=3,
+                          num_warmups=2, disable_tqdm=True, ready_check_timeout_sec=0,
+                          header=['X-Test-Route=single'])
+            write(cfg, dict(sample_workers=2, vllm_bench_serve=single))
+            subprocess.run([sys.executable, str(REPO/'scripts/run_perf.py'), '--config', str(cfg),
+                            '--output', str(root/'single')], env=env, check=True, timeout=180)
+            summary = json.loads(next((root/'single').glob('*/summary.json')).read_text())
+            assert summary['requests'] == dict(selected=3, dispatched=3, successful=3), summary
+            with urllib.request.urlopen(base+'/health') as response:
+                single_stats = json.load(response)
+            assert single_stats['requests'] - stats['requests'] == 5, single_stats
+            assert single_stats['routed'] == 5 and single_stats['tokenize_routed'] == 1, single_stats
             write(root/'verification.json', dict(counts=measured, server=stats))
         finally:
             server.terminate()

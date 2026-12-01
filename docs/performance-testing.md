@@ -91,7 +91,7 @@ perf-suite --report-only --output "$run_dir"
 
 重建按启动配置展开应执行的轮次，再核对保存的计划。缺少必跑轮次会反映在总状态中。SLO 和吞吐量取自已校验的官方 `vllm-result.json`。新运行会将各轮脱敏后的 setup.json 摘要、TPOT 有效样本数等观测计数，与运行标识、轮次和官方结果绑定校验；配置缺失或更改时，该轮不能作为完整测量或可信选档依据。旧运行仍按其原有格式校验，不追溯提供配置完整性保证。包含新式配置摘要的轮次与旧版运行计划冲突时，重建会标记该轮无效。这些摘要用于发现意外损坏，不提供防篡改认证。其他运行的错误记录会产生警告；最终汇总发布时收到中断，本次运行会记录为 `interrupted`。
 
-轮次目录、摘要、报告、结果文件或新版 setup.json 使用符号链接时，该轮标为 `invalid_stage_record`，其余轮次继续汇总。读取单轮摘要、报告、结果或配置失败时，报告记录该轮错误并继续；根报告发布失败时，重建命令返回非零。启用原生导出后，`export_status` 记录执行结果，`export_integrity` 记录归档校验结果。新运行使用相对路径和 SHA-256，整个目录搬迁后仍可核对；缺失、损坏或非法的导出记录会使总报告标为失败。v5 的 `export_requested` 取自校验通过的本轮 setup.json（save_result 或 append_result）。导出状态与配置矛盾，或完成导出却缺少文件清单时，`export_integrity` 为 `invalid`，总状态为失败，测量结果仍可读取。此前格式缺少清单时显示 `unverified`，可定位的旧文件缺失时显示 `missing`。
+轮次目录、摘要、报告、结果文件或新版 setup.json 使用符号链接时，该轮标为 `invalid_stage_record`，其余轮次继续汇总。读取单轮摘要、报告、结果或配置失败时，报告记录该轮错误并继续；根报告发布失败时，重建命令返回非零。启用原生导出后，`export_status` 记录执行结果，`export_integrity` 记录归档校验结果。新运行使用相对路径和 SHA-256，整个目录搬迁后仍可核对；缺失、损坏或非法的导出记录会使总报告标为失败。v5 报告根据校验通过的本轮 `setup.json` 判断是否请求了导出。只要 `options.save_result` 或 `options.append_result` 为真，或 `plot_exports` 非空，`export_requested` 就为 `true`。仅开启 `--plot-timeline` 或 `--plot-dataset-stats` 也属于请求导出。导出状态与配置矛盾，或完成导出却缺少文件清单时，`export_integrity` 为 `invalid`，总状态为失败，测量结果仍可读取。此前格式缺少清单时显示 `unverified`，可定位的旧文件缺失时显示 `missing`。
 
 重建只读取本地计划、阶段记录和官方产物，运行时的 NAS、密钥和 API 都无需提供。`not_started_or_unrecorded` 表示计划中有该轮但没有启动证据，`unconfirmed` 表示对应操作没有可确认的提交记录。根报告可重复生成；重建命令返回成功表示报告已生成，压测结论看 `summary.json` 的 `overall_status`。
 

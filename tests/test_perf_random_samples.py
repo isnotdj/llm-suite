@@ -93,7 +93,7 @@ class ParallelRandomSamples(unittest.TestCase):
             for batch in (1, 4):
                 args.random_batch_size = batch
                 with self.subTest(batch=batch):
-                    self.assertEqual(get_samples(args, tokenizer), parallel_samples(args, tokenizer, 8))
+                    self.assertEqual(get_samples(args, tokenizer), parallel_samples(args, tokenizer, 8, path))
 
 
 if __name__ == '__main__':

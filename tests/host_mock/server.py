@@ -18,7 +18,7 @@ async def health():
 @app.get('/v1/models')
 async def models():
     stats['discoveries'] = stats.get('discoveries', 0) + 1
-    return {'data': [{'id': 'served', 'root': 'mock/discovered-model'}]}
+    return {'data': [{'id': 'served', 'root': os.environ['MOCK_TOKENIZER']}]}
 
 @app.post('/pooling')
 async def pooling(request: Request):

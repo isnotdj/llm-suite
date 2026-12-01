@@ -119,7 +119,7 @@ execution:
 
 ### 完整 YAML 与压测参数
 
-纯文本 random 压测可在 `execution.perf` 下设置 `sample_workers: 8`，single 和各分阶段均生效。默认值为 1，使用原生采样。设置大于 1 时，每轮共用原生 seed 和前缀，并行生成 prompt；需要随机补 token 的样本由主进程按原顺序生成；其他数据集和单样本轮次仍走原生路径。中断压测或任一采样进程失败时，套件终止并回收本轮采样进程。每个采样进程加载 tokenizer，按客户端可用 CPU 和内存设置数量。请求并发由 single 的 `--max-concurrency` 或 scan 的 `concurrency` 控制。
+纯文本 random 压测可在 `execution.perf` 下设置 `sample_workers: 8`，single 和各分阶段均生效。默认值为 1，使用原生采样。设置大于 1 时，每轮共用原生 seed 和前缀，并行生成 prompt；需要随机补 token 的样本由主进程按原顺序生成；其他数据集和单样本轮次仍走原生路径。中断压测或任一采样进程失败时，套件终止并回收本轮采样进程。独立 single 入口自动发现模型时，采样进程使用服务返回的模型根路径加载 tokenizer。每个采样进程加载 tokenizer，按客户端可用 CPU 和内存设置数量。请求并发由 single 的 `--max-concurrency` 或 scan 的 `concurrency` 控制。
 
 调用 `vllm bench serve` 时，终端实时显示原生启动信息、请求进度条和结果表。进度条写入 stderr，启动信息和结果表写入 stdout。每轮结果表同时保存在运行目录的 `vllm-report.txt`。终端输出或进度条的管道断开后，测量和结果归档继续运行。
 
@@ -127,6 +127,7 @@ execution:
 
 random、random-mm、random-rerank 和 prefix_repetition 由客户端生成样本，须省略 `--dataset-path`。
 timed_trace 使用 `openai` 或 `vllm` completions 后端。
+openai-embeddings-chat、openai-embeddings-clip 和 openai-embeddings-vlm2vec 每次接收一段对话；使用 random 时 batch size 设为 1。
 random 配合 vllm-rerank 时，每批首条为 query，其余为文档，尾批也须至少两条。
 timed_trace 以及使用 OpenAI 兼容生成后端的 random、random-mm 会自动开启 `ignore_eos`，各轮 `setup.json` 记录生效的选项值。
 

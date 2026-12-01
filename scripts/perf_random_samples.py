@@ -98,7 +98,7 @@ def collect_prompts(context, generate, jobs, samples):
             reader.close()
 
 
-def parallel_samples(args, tokenizer, workers):
+def parallel_samples(args, tokenizer, workers, tokenizer_id):
     from copy import deepcopy
     from vllm.benchmarks.datasets import RandomDataset
     from vllm.benchmarks.datasets.datasets import _parse_range_ratio
@@ -118,7 +118,6 @@ def parallel_samples(args, tokenizer, workers):
         deepcopy(dataset._rng), count, ratio, args.random_input_len, args.random_output_len, tokenizer)
     native_generate = dataset.generate_token_sequence
     prepared = [None] * count
-    tokenizer_id = args.tokenizer or args.model
 
     def generate(**params):
         index = params['index']

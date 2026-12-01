@@ -259,11 +259,13 @@ def prepare_benchmark_address(args):
     return origin
 
 
+# These native adapters put one conversation in "messages". The other
+# pooling adapters accept lists as "input" or as a rerank query and documents.
+CHAT_EMBEDDINGS = ('openai-embeddings-chat', 'openai-embeddings-clip', 'openai-embeddings-vlm2vec')
 POOLING_PATHS = {
-    'openai-embeddings': '/embeddings', 'openai-embeddings-chat': '/embeddings',
-    'openai-embeddings-clip': '/embeddings', 'openai-embeddings-vlm2vec': '/embeddings',
-    'infinity-embeddings': '/embeddings', 'infinity-embeddings-clip': '/embeddings',
-    'vllm-pooling': '/pooling', 'vllm-rerank': '/rerank',
+    **dict.fromkeys(CHAT_EMBEDDINGS, '/embeddings'),
+    'openai-embeddings': '/embeddings', 'infinity-embeddings': '/embeddings',
+    'infinity-embeddings-clip': '/embeddings', 'vllm-pooling': '/pooling', 'vllm-rerank': '/rerank',
 }
 
 
@@ -331,6 +333,8 @@ def validate_request_mode(args, *, staged):
         raise ValueError('--random-batch-size must be a positive integer')
     if args.random_batch_size > 1 and not (pooling and args.dataset_name in ('random', 'random-rerank')):
         raise ValueError('--random-batch-size above 1 requires a batched pooling workload')
+    if backend in CHAT_EMBEDDINGS and (args.random_batch_size > 1 or args.dataset_name == 'random-rerank'):
+        raise ValueError(f'{backend} expects a single conversation, not a list of prompts')
     if args.dataset_name == 'random' and backend == 'vllm-rerank':
         # The first prompt in each native random batch is the query, the rest are documents.
         if args.random_batch_size == 1 or num_prompts % args.random_batch_size == 1:
@@ -544,20 +548,11 @@ def run_native(raw, root, stage, validate_only, summary, *, measured_count=None,
         summary['request_count_status'] = 'unknown'
         checkpoint = dict(summary, requests=dict(selected=None, dispatched=None, successful=None))
     atomic_json(root/'summary.json', checkpoint)
-    with observe_requests(serve, counts, root, summary, measured_count,
-                          origin=origin, headers=headers, backend=backend, sample_workers=sample_workers):
+    on_discovery = resolve_filename if (export or plots) and export_name is None else None
+    with observe_requests(serve, counts, root, summary, measured_count, origin=origin, headers=headers,
+                          backend=backend, sample_workers=sample_workers, on_discovery=on_discovery):
         report = NativeReport(root, artifacts, setup['options'])
         args.save_result = args.append_result = False
-        discover_name = (export or plots) and export_name is None
-        if discover_name:
-            discover = serve.get_first_model_from_server
-
-            async def discover_model(*call_args, **kwargs):
-                model = await discover(*call_args, **kwargs)
-                resolve_filename(model[1])
-                return model
-
-            serve.get_first_model_from_server = discover_model
         if plots:
             def plot_filename(namespace, model_id, label, current_dt):
                 directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -570,8 +565,6 @@ def run_native(raw, root, stage, validate_only, summary, *, measured_count=None,
         finally:
             if plots:
                 serve.compute_result_filename = native_filename
-            if discover_name:
-                serve.get_first_model_from_server = discover
             report.close()
             args.save_result, args.append_result = options['save_result'], options['append_result']
         status = archive_measurement(serve, args, root, result, counts, artifacts, summary,
@@ -650,7 +643,8 @@ def portable(value):
 
 
 @contextmanager
-def observe_requests(serve, counts, root, summary, measured_count=None, *, origin, headers=None, backend=None, sample_workers=1):
+def observe_requests(serve, counts, root, summary, measured_count=None, *, origin, headers=None, backend=None,
+                     sample_workers=1, on_discovery=None):
     # Warmups also carry pbar. Only count dispatches after the measured
     # request iterator starts. Readiness, probes and profiler calls omit pbar.
     arrivals = getattr(serve, 'get_request', None)
@@ -681,11 +675,25 @@ def observe_requests(serve, counts, root, summary, measured_count=None, *, origi
             counts['tpot_samples'] = sum(length > 1 for length in result['output_lens'])
             return result
 
+    discovered_model = None
+    discover = getattr(serve, 'get_first_model_from_server', None)
+    observe_discovery = discover is not None and (sample_workers > 1 or on_discovery is not None)
+
+    async def discover_model(*args, **kwargs):
+        nonlocal discovered_model
+        model = await discover(*args, **kwargs)
+        discovered_model = model[1]  # vLLM uses the returned root to load the tokenizer.
+        if on_discovery is not None:
+            on_discovery(discovered_model)
+        return model
+
     if sample_workers > 1:
         def get_samples(args, tokenizer):
-            if args.dataset_name == 'random' and args.num_prompts > 1 and tokenizer is not None and (args.tokenizer or args.model):
+            if args.dataset_name == 'random' and args.num_prompts > 1 and tokenizer is not None:
                 from perf_random_samples import parallel_samples
-                return parallel_samples(args, tokenizer, sample_workers)
+                tokenizer_id = args.tokenizer if args.tokenizer is not None else (
+                    args.model if args.model is not None else discovered_model)
+                return parallel_samples(args, tokenizer, sample_workers, tokenizer_id)
             return native_samples(args, tokenizer)
 
     def selected(*args, **kwargs):
@@ -759,6 +767,8 @@ def observe_requests(serve, counts, root, summary, measured_count=None, *, origi
         return request
 
     try:
+        if observe_discovery:
+            serve.get_first_model_from_server = discover_model
         if measured_count is not None:
             serve.benchmark = measured_benchmark
         if native_http is not None:
@@ -769,6 +779,8 @@ def observe_requests(serve, counts, root, summary, measured_count=None, *, origi
         serve.ASYNC_REQUEST_FUNCS = {name: observe(fn) for name, fn in backends.items()}
         yield
     finally:
+        if observe_discovery:
+            serve.get_first_model_from_server = discover
         if native_http is not None:
             serve.aiohttp = native_http
         if arrivals is not None:

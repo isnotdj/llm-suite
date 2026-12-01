@@ -31,6 +31,7 @@ perf-suite --config /workspace/perf.native.json --output /outputs
 
 random、random-mm、random-rerank 和 prefix_repetition 由客户端生成样本，须省略 `--dataset-path`。
 timed_trace 使用 `openai` 或 `vllm` completions 后端。
+openai-embeddings-chat、openai-embeddings-clip 和 openai-embeddings-vlm2vec 每次接收一段对话；使用 random 时 batch size 设为 1。
 random 配合 vllm-rerank 时，每批首条为 query，其余为文档，尾批也须至少两条。
 timed_trace 以及使用 OpenAI 兼容生成后端的 random、random-mm 会自动开启 `ignore_eos`，各轮 `setup.json` 记录生效的选项值。
 

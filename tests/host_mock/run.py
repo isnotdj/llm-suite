@@ -41,14 +41,14 @@ def main():
     args = parser.parse_args()
     root = args.output.resolve()
     root.mkdir(parents=True, exist_ok=False)
-    make_tokenizer(root / 'tokenizer')
+    make_tokenizer(root / 'discovered-model')
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
         port = sock.getsockname()[1]
-    env = dict(os.environ, MOCK_TOKENIZER=str(root / 'tokenizer'), TOKENIZERS_PARALLELISM='false')
+    env = dict(os.environ, MOCK_TOKENIZER=str(root / 'discovered-model'), TOKENIZERS_PARALLELISM='false')
     base = f'http://127.0.0.1:{port}'
     config = json.loads((REPO/'perf.example.json').read_text())
-    config['vllm_bench_serve'].update(base_url=base, tokenizer=str(root/'tokenizer'),
+    config['vllm_bench_serve'].update(base_url=base, tokenizer=str(root/'discovered-model'),
                                      random_range_ratio={'input': '0.25', 'output': '0'})
     config.update(profiles=[{'name':'tiny', 'vllm_bench_serve':{'random_input_len':64,'random_output_len':16}}],
                   concurrency=[1, 2], requests_per_concurrency=2, overload_concurrency=[3], soak_requests=7,
@@ -90,7 +90,7 @@ def main():
             single = dict(config['vllm_bench_serve'], random_input_len=64, num_prompts=3,
                           num_warmups=2, disable_tqdm=True, ready_check_timeout_sec=0,
                           header=['X-Test-Route=single'])
-            del single['model']
+            del single['model'], single['tokenizer']
             single.update(save_result=True, plot_timeline=True, input_len=48)
             write(cfg, dict(sample_workers=2, vllm_bench_serve=single))
             subprocess.run([sys.executable, str(REPO/'scripts/run_perf.py'), '--config', str(cfg),
@@ -106,7 +106,7 @@ def main():
             assert json.loads((single_dir/'setup.json').read_text())['options']['random_input_len'] == 48
             saved = next((single_dir/'exports').glob('*discovered-model*.json'))
             assert saved.with_suffix('.timeline.html').is_file(), saved
-            rerank = dict(model='fixture', tokenizer=str(root/'tokenizer'), base_url=base,
+            rerank = dict(model='fixture', tokenizer=str(root/'discovered-model'), base_url=base,
                           backend='vllm-rerank', endpoint='/v1/rerank', dataset_name='random-rerank',
                           random_batch_size=4, num_prompts=4, random_input_len=32)
             write(cfg, dict(vllm_bench_serve=rerank))

@@ -387,6 +387,38 @@ class NativeBenchmarkTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'URL must end'):
                         validate_request_mode(args, staged=False)
 
+    def test_discovered_root_reaches_parallel_sampler_without_export(self):
+        from perf_bench_serve import observe_requests
+        from unittest.mock import AsyncMock, Mock
+        discover = AsyncMock(return_value=('served-name', '/fixture/model-root'))
+        serve = SimpleNamespace(get_samples=Mock(), ASYNC_REQUEST_FUNCS={}, get_first_model_from_server=discover)
+        args = SimpleNamespace(model=None, tokenizer=None, dataset_name='random', num_prompts=2)
+        tokenizer = object()
+        with tempfile.TemporaryDirectory() as tmp, patch('perf_random_samples.parallel_samples',
+                                                         return_value=[object(), object()]) as parallel:
+            with observe_requests(serve, {}, Path(tmp), {}, origin=URL('http://localhost'), sample_workers=8):
+                self.assertEqual(asyncio.run(serve.get_first_model_from_server()), discover.return_value)
+                serve.get_samples(args, tokenizer)
+                parallel.assert_called_once_with(args, tokenizer, 8, '/fixture/model-root')
+                args.tokenizer = '/fixture/explicit'
+                serve.get_samples(args, tokenizer)
+                parallel.assert_called_with(args, tokenizer, 8, '/fixture/explicit')
+            self.assertIs(serve.get_first_model_from_server, discover)
+            discover.assert_awaited_once()
+
+    def test_chat_embeddings_reject_list_prompts(self):
+        from perf_bench_serve import validate_request_mode
+        parser = argparse.ArgumentParser()
+        register(parser)
+        for backend in ('openai-embeddings-chat', 'openai-embeddings-clip', 'openai-embeddings-vlm2vec'):
+            args = parser.parse_args(['--model', 'fixture', '--dataset-name', 'random', '--base-url',
+                                      'http://localhost', '--endpoint', '/v1/embeddings', '--backend', backend])
+            self.assertEqual(validate_request_mode(args, staged=False), backend)
+            for dataset, size in [('random', 2), ('random-rerank', 1)]:
+                args.dataset_name, args.random_batch_size = dataset, size
+                with self.subTest(backend=backend, dataset=dataset), self.assertRaisesRegex(ValueError, 'conversation'):
+                    validate_request_mode(args, staged=False)
+
     def test_random_rerank_batch_shape(self):
         from perf_bench_serve import validate_request_mode
         parser = argparse.ArgumentParser()

@@ -32,6 +32,10 @@ def register(parser):
     parser.add_argument('--random-input-len', type=int, default=1024)
     parser.add_argument('--random-output-len', type=int, default=128)
     parser.add_argument('--random-prefix-len', type=int, default=0)
+    parser.add_argument('--input-len', type=int)
+    parser.add_argument('--output-len', type=int)
+    parser.add_argument('--num-warmups', type=int, default=0)
+    parser.add_argument('--probe-request-rate', type=float, default=0)
     parser.set_defaults(random_mm_limit_mm_per_prompt={'image': 1},
                         random_mm_bucket_config={(32, 32, 1): 1.0},
                         random_mm_base_items_per_request=1, random_mm_num_mm_items_range_ratio=0.0)
@@ -288,7 +292,7 @@ class NativeBenchmarkTests(unittest.TestCase):
                     ('openai-chat', '/mychat/completions', 2, 'must end with'),
                     ('openai', '/embeddings', None, None),
                     ('openai-embeddings', '/embeddings', 1, None),
-                    ('openai-audio', '/audio/transcriptions', 2, 'HF ASR dataset')):
+                    ('openai-audio', '/audio/transcriptions', 2, 'ASR dataset')):
                 options = dict(model='mock', backend=backend, base_url='http://localhost/gateway/v1', endpoint=endpoint)
                 if cap is not None:
                     options['max_concurrency'] = cap
@@ -485,6 +489,7 @@ class NativeBenchmarkTests(unittest.TestCase):
                         p.add_argument(flag)
                     p.add_argument('--num-prompts', type=int, default=200)
                 serve.add_cli_args = parser
+                serve.compute_result_filename = lambda *args: 'fixture.json'
                 serve.get_samples = lambda: [] if case == 'empty' else [0,1,2]
                 async def send(*, session, success, **kwargs):
                     await session.post(url='http://127.0.0.1:8000/v1/completions', headers={})

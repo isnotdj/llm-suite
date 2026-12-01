@@ -15,6 +15,18 @@ stats = dict(requests=0, routed=0, tokenize_routed=0, active=0, peak_active=0, w
 async def health():
     return dict(status='ok', **stats)
 
+@app.get('/v1/models')
+async def models():
+    stats['discoveries'] = stats.get('discoveries', 0) + 1
+    return {'data': [{'id': 'served', 'root': 'mock/discovered-model'}]}
+
+@app.post('/v1/rerank')
+async def rerank(request: Request):
+    body = await request.json()
+    assert len(body['documents']) == 4 and isinstance(body['query'], str)
+    return {'results': [{'index': i, 'relevance_score': 0.5} for i in range(4)],
+            'usage': {'prompt_tokens': 32}}
+
 @app.post('/tokenize')
 async def tokenize(request: Request):
     if request.headers.get('X-Test-Route') == 'single':

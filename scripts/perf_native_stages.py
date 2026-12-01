@@ -84,6 +84,7 @@ def workloads(raw):
     if not isinstance(profiles, list) or not profiles:
         raise ValueError('profiles must be a nonempty array')
     result = {}
+    parser = None
     seen = set()
     for profile in profiles:
         if not isinstance(profile, dict) or profile.keys() - {'name', 'vllm_bench_serve'}:
@@ -100,6 +101,14 @@ def workloads(raw):
             opts['header'] = base['header'] + override['header']
         if not opts.get('model') or not opts.get('dataset_name'):
             raise ValueError(f'{name}: set native model and dataset_name')
+        if '_namespace' not in opts:
+            from vllm.benchmarks import serve
+            from perf_bench_serve import benchmark_parser, effective_options, parse_options, profile_options
+            if parser is None:
+                parser = benchmark_parser(serve)
+            namespace = parse_options(parser, opts)
+            effective_options(namespace, opts, name)
+            opts = profile_options(namespace)
         result[name] = opts
     return result
 

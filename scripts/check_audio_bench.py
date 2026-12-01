@@ -57,13 +57,19 @@ def main():
             serve.add_cli_args(parser)
             baseline = serve.main(parse_options(parser, opts))
             code = run_perf(['--config', str(config), '--output', str(root/'out')])
+            audio_jsonl = root/'audio.jsonl'
+            audio_jsonl.write_text(json.dumps(dict(prompt='Transcribe.', audio=str(audio/'sample.wav'))) + '\n')
+            custom = dict(opts, dataset_name='custom_audio', dataset_path=str(audio_jsonl))
+            del custom['hf_name']
+            config.write_text(json.dumps(dict(vllm_bench_serve=custom)))
+            custom_code = run_perf(['--config', str(config), '--output', str(root/'custom')])
         finally:
             server.shutdown()
             worker.join()
         result = next((root/'out').glob('*/vllm-result.json'), None)
         saved = json.loads(result.read_text()) if result else {}
         fields = ('completed', 'generated_texts', 'output_lens')
-        if len(uploads) != 2 or any(saved.get(k) != baseline[k] for k in fields):
+        if custom_code or len(uploads) != 3 or any(saved.get(k) != baseline[k] for k in fields):
             raise RuntimeError(f'Offline ASR results differ from native vLLM (uploads={len(uploads)})')
         if baseline['completed'] != 1 or code or saved['generated_texts'] != ['hello']:
             raise RuntimeError('Offline ASR did not return the mock transcription')

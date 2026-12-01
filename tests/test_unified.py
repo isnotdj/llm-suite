@@ -343,7 +343,8 @@ with patch.object(tempfile.TemporaryDirectory, 'cleanup', cleanup), patch.object
                        ['--random-output-len=64', '--random-output-len', '128']):
             with self.subTest(tokens=tokens):
                 self.assertEqual(lengths({'bench': tokens}), [(4096, 128), (16384, 128), (65536, 128)])
-        for tokens in (['--random-input-len', '1024'], ['--random-input-len=1024', '--random-output-len=128']):
+        for tokens in (['--random-input-len', '1024'], ['--input_len=8192'],
+                       ['--random-input-len=1024', '--random-output-len=128']):
             with self.subTest(tokens=tokens), self.assertRaisesRegex(ValueError, 'profiles'):
                 lengths(dict(bench=tokens))
         config = dict(bench=['--random-input-len=256', '--random-output-len=128'],

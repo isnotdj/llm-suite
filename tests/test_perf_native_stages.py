@@ -94,6 +94,24 @@ class NativeStages(unittest.TestCase):
         self.file.write_text(json.dumps(self.cfg))
         return main(['--config',str(self.file),'--output',str(self.root/'out'),*args])
 
+    def test_stage_contract_before_traffic(self):
+        cases = [
+            (dict(num_warmups=1), 'num-warmups'),
+            (dict(probe_request_rate=0.5), 'probe-request-rate'),
+            (dict(input_len=128, random_input_len=64), 'conflicts'),
+            (dict(dataset_name='custom_audio', dataset_path='/data/audio.jsonl'), 'single-run'),
+        ]
+        for options, diagnostic in cases:
+            self.cfg['profiles'] = [dict(name='first'), dict(name='second', vllm_bench_serve=options)]
+            self.assertEqual(self.launch(), 1)
+            self.assertIn(diagnostic, max((self.root/'out').glob('*/summary.json')).read_text())
+        self.assertEqual(self.calls, [])
+        self.cfg['profiles'] = [dict(name='ok', vllm_bench_serve=dict(input_len=48, output_len=8,
+                                num_warmups=0, probe_request_rate=0))]
+        self.assertEqual(self.launch('--validate-only'), 0)
+        setup = json.loads(next((self.root/'out').glob('*/ok/setup.json')).read_text())
+        self.assertEqual((setup['options']['random_input_len'], setup['options']['random_output_len']), (48, 8))
+
     def test_last_profile_invalid_before_first_dispatch(self):
         self.cfg['profiles'].append(dict(name='invalid', vllm_bench_serve={'random_range_ratio': 1}))
         with self.subTest(mode='validate'):

@@ -87,6 +87,8 @@ def main():
             single = dict(config['vllm_bench_serve'], random_input_len=64, num_prompts=3,
                           num_warmups=2, disable_tqdm=True, ready_check_timeout_sec=0,
                           header=['X-Test-Route=single'])
+            del single['model']
+            single.update(save_result=True, plot_timeline=True, input_len=48)
             write(cfg, dict(sample_workers=2, vllm_bench_serve=single))
             subprocess.run([sys.executable, str(REPO/'scripts/run_perf.py'), '--config', str(cfg),
                             '--output', str(root/'single')], env=env, check=True, timeout=180)
@@ -96,6 +98,19 @@ def main():
                 single_stats = json.load(response)
             assert single_stats['requests'] - stats['requests'] == 5, single_stats
             assert single_stats['routed'] == 5 and single_stats['tokenize_routed'] == 1, single_stats
+            assert single_stats['discoveries'] == 1, single_stats
+            single_dir = next((root/'single').iterdir())
+            assert json.loads((single_dir/'setup.json').read_text())['options']['random_input_len'] == 48
+            saved = next((single_dir/'exports').glob('*discovered-model*.json'))
+            assert saved.with_suffix('.timeline.html').is_file(), saved
+            rerank = dict(model='fixture', tokenizer=str(root/'tokenizer'), base_url=base,
+                          backend='vllm-rerank', endpoint='/v1/rerank', dataset_name='random-rerank',
+                          random_batch_size=4, num_prompts=4, random_input_len=32)
+            write(cfg, dict(vllm_bench_serve=rerank))
+            subprocess.run([sys.executable, str(REPO/'scripts/run_perf.py'), '--config', str(cfg),
+                            '--output', str(root/'rerank')], env=env, check=True, timeout=180)
+            ranked = json.loads(next((root/'rerank').glob('*/summary.json')).read_text())
+            assert ranked['requests'] == dict(selected=1, dispatched=1, successful=1), ranked
             write(root/'verification.json', dict(counts=measured, server=stats))
         finally:
             server.terminate()

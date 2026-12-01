@@ -103,14 +103,14 @@ def performance(value, model):
             if dataset.dataset_name != 'random':
                 raise ValueError('Set perf.profiles explicitly for a staged non-random dataset')
             common_flags = {canonical_option(arg).partition('=')[0] for arg in common if arg.startswith('--')}
-            if '--random-input-len' in common_flags:
-                raise ValueError('Set profiles explicitly to change --random-input-len in a staged run')
+            if common_flags & {'--random-input-len', '--input-len'}:
+                raise ValueError('Set profiles explicitly to change --random-input-len or --input-len in a staged run')
             profiles = []
             for profile in profile_defaults:
                 bench = []
                 for key, default in profile['vllm_bench_serve'].items():
                     flag = '--' + key.replace('_', '-')
-                    if flag != '--random-output-len' or flag not in common_flags:
+                    if flag != '--random-output-len' or not common_flags & {flag, '--output-len'}:
                         bench.extend([flag, str(default)])
                 profiles.append(dict(name=profile['name'], bench=bench))
             conf['profiles'] = profiles

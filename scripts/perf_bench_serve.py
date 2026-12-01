@@ -1,6 +1,7 @@
 """Run JSON-configured benchmarks with the pinned upstream serving CLI."""
 import argparse
 import hashlib
+from copy import copy
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from importlib.metadata import PackageNotFoundError, version
 import json
@@ -19,7 +20,7 @@ from run_inputs import ProgressStream
 
 
 class BenchmarkArgumentError(ValueError):
-    """A parser diagnostic containing only known option names."""
+    """A public configuration diagnostic that omits benchmark argument values."""
 
 
 class BenchmarkArgumentParser(argparse.ArgumentParser):
@@ -123,6 +124,34 @@ def connection_argv(api_url, argv):
     return defaults + argv
 
 
+def effective_options(args, explicit, profile=None):
+    """Resolve the length aliases applied by vLLM 0.34 before it samples."""
+    output_fields = ('random_output_len', 'sharegpt_output_len', 'custom_output_len',
+                     'hf_output_len', 'spec_bench_output_len', 'prefix_repetition_output_len')
+    for alias, targets in (('input_len', ('random_input_len',)), ('output_len', output_fields)):
+        value = getattr(args, alias, None)
+        if value is None:
+            continue
+        for target in targets:
+            if profile and target in explicit and getattr(args, target) != value:
+                flags = [key.replace('_', '-') for key in (alias, target)]
+                raise BenchmarkArgumentError(f'{profile}: --{flags[0]} conflicts with --{flags[1]}')
+            setattr(args, target, value)
+    if profile:
+        for field in ('num_warmups', 'probe_request_rate'):
+            if getattr(args, field, 0) != 0:
+                raise BenchmarkArgumentError(f"{profile}: --{field.replace('_', '-')} must be zero in staged runs")
+
+
+def profile_options(args):
+    # Only these fields are needed outside the parser for input binding and planning.
+    fields = ('model', 'tokenizer', 'dataset_path', 'dataset_name', 'header', 'lora_modules',
+              'prefix_repetition_num_prefixes', 'percentile_metrics', 'metric_percentiles',
+              'trust_remote_code', 'hf_name')
+    return {**{key: getattr(args, key) for key in fields if getattr(args, key, None) is not None},
+            '_namespace': args}
+
+
 def prepare_argv_config(raw, *, public_flags=None):
     """Parse each complete argv with the installed official parser, before creating outputs."""
     from vllm.benchmarks import serve
@@ -142,14 +171,14 @@ def prepare_argv_config(raw, *, public_flags=None):
         model_headers = {}
     if not isinstance(model_headers, dict):
         raise ValueError('model_headers must be a header mapping')
-    def parse(argv, staged):
+    def parse(argv, profile=None):
         argv = [canonical_option(token) for token in argv]
         # The suite owns configuration loading. Only serving options may enter this parser.
         if '--config' in argv or any(token in ('-h', '--help') or token.startswith('--help=') for token in argv):
             raise ValueError('Expected benchmark serving options')
         if model_api_url is not None:
             argv = connection_argv(model_api_url, argv)
-        if staged:
+        if profile is not None:
             options({token.partition('=')[0][2:]: True for token in argv if token.startswith('--')})
         try:
             namespace = parser.parse_args(argv)
@@ -161,19 +190,16 @@ def prepare_argv_config(raw, *, public_flags=None):
         headers = bench_headers(entries + (namespace.header or []))
         if headers:
             namespace.header = [f'{name}={value}' for name, value in headers.items()]
-        # Only expose the fields used by stage planning, input binding and redaction.
-        fields = ('model', 'tokenizer', 'dataset_path', 'dataset_name', 'header', 'lora_modules',
-                  'prefix_repetition_num_prefixes', 'percentile_metrics', 'metric_percentiles',
-                  'trust_remote_code', 'hf_name')
-        return {**{k: getattr(namespace, k) for k in fields if getattr(namespace, k, None) is not None},
-                '_namespace': namespace}
+        explicit = {token.partition('=')[0][2:].replace('-', '_') for token in argv if token.startswith('--')}
+        effective_options(namespace, explicit, profile)
+        return profile_options(namespace)
 
     if 'profiles' not in raw:
-        single = {'vllm_bench_serve': dict(parse(base, False), _single=True)}
+        single = {'vllm_bench_serve': dict(parse(base), _single=True)}
         if 'sample_workers' in raw:
             single['sample_workers'] = raw['sample_workers']
         return single
-    profiles = [dict(name=p['name'], vllm_bench_serve=parse(base + p['bench'], True))
+    profiles = [dict(name=p['name'], vllm_bench_serve=parse(base + p['bench'], p['name']))
                 for p in raw.pop('profiles')]
     return dict(raw, profiles=profiles, vllm_bench_serve={})
 
@@ -248,7 +274,8 @@ def validate_request_mode(args, *, staged):
             raise ValueError('Random input and prefix lengths must be nonnegative and output length must be positive')
     if args.random_batch_size < 1:
         raise ValueError('--random-batch-size must be a positive integer')
-    if args.random_batch_size > 1 and not (embeddings and args.dataset_name == 'random'):
+    if args.random_batch_size > 1 and not (embeddings and args.dataset_name == 'random'
+                                           or args.dataset_name == 'random-rerank' and pooling):
         raise ValueError('--random-batch-size above 1 requires random embeddings')
     if args.dataset_name == 'random-mm' and (embeddings or args.backend != 'openai-chat'):
         raise ValueError('random-mm requires the openai-chat backend')
@@ -264,13 +291,13 @@ def validate_request_mode(args, *, staged):
         # Reuse the pinned sampler's static checks without loading a tokenizer or sampling any media.
         RandomMultiModalDataset(random_seed=args.seed).get_mm_item_sampling_params(
             args.random_mm_base_items_per_request, args.random_mm_num_mm_items_range_ratio, limits, buckets)
-    audio_input = False
+    audio_input = args.dataset_name == 'custom_audio' and args.backend == 'openai-audio'
     if args.dataset_name == 'hf':
         from vllm.benchmarks.datasets import ASRDataset
         audio_input = any(value in ASRDataset.SUPPORTED_DATASET_PATHS
                           for value in (args.hf_name, args.dataset_path))
     if audio_input != (args.backend == 'openai-audio' and not embeddings):
-        raise ValueError('Audio requests require the openai-audio backend and an HF ASR dataset')
+        raise ValueError('Audio requests require the openai-audio backend and an ASR dataset')
     if embeddings:
         if args.goodput:
             raise ValueError('--goodput requires generation requests')
@@ -340,9 +367,7 @@ def run_native(raw, root, stage, validate_only, summary, *, measured_count=None,
         raise ValueError(f'Native benchmarks require vllm==0.34.0, found {installed}')
     from vllm.benchmarks import serve
 
-    parser = benchmark_parser(serve)
     try:
-        from copy import copy
         opts = raw['vllm_bench_serve']
         if '_namespace' in opts:
             args = copy(opts['_namespace'])
@@ -350,7 +375,8 @@ def run_native(raw, root, stage, validate_only, summary, *, measured_count=None,
                 if not key.startswith('_'):
                     setattr(args, key, float(value) if key == 'request_rate' else value)
         else:
-            args = parse_options(parser, opts)
+            args = parse_options(benchmark_parser(serve), opts)
+            effective_options(args, opts)
     except SystemExit as exc:
         raise ValueError('Invalid vllm_bench_serve options') from exc
     sample_workers = positive(raw.get('sample_workers', 1), 'sample_workers')
@@ -380,8 +406,9 @@ def run_native(raw, root, stage, validate_only, summary, *, measured_count=None,
     export = bool(args.save_result or args.append_result)
     plots = [suffix for flag, suffix in [('plot_timeline', '.timeline.html'), ('plot_dataset_stats', '.dataset_stats.png')]
              if getattr(args, flag, False)]
-    export_name = export_filename(args) if export or plots or args.result_filename is not None else None
+    export_name = args.result_filename
     single = opts.get('_single', False)
+    reserved = set()
     if single:
         from run_inputs import check_output, require_local_output
         directory = (root/export_dir).resolve()
@@ -397,15 +424,33 @@ def run_native(raw, root, stage, validate_only, summary, *, measured_count=None,
             if any(directory.is_relative_to(path) for path in reserved):
                 raise ValueError('Native export directory collides with a suite artifact')
             directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    else:
+        if export_dir.is_absolute() or '..' in export_dir.parts:
+            raise ValueError('result_dir must be a relative directory inside this run’s exports/')
+        directory = root/'exports'/export_dir
+    args.result_dir = str(directory)
+
+    # Capture the official generator before installing the plot hook.
+    native_filename = getattr(serve, 'compute_result_filename', None)
+
+    def resolve_filename(model_id):
+        nonlocal export_name
+        if export_name is None:
+            naming = copy(args)
+            naming.result_dir = None
+            naming.save_result = True
+            stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
+            export_name = native_filename(naming, model_id, args.label, stamp)
+        if export_name in ('', '.', '..') or Path(export_name).name != export_name:
+            raise ValueError('result_filename must be a single filename; use result_dir for subdirectories')
+        if single and (export or plots):
             primary = directory/export_name
             for path in [primary, primary.with_suffix('.pytorch.json'), *(primary.with_suffix(s) for s in plots)]:
                 if path in reserved or path.is_symlink() or path.exists():
                     raise ValueError(f'Native export destination is reserved or already exists: {path}')
-        args.result_dir = str(directory)
-    else:
-        if export_dir.is_absolute() or '..' in export_dir.parts:
-            raise ValueError('result_dir must be a relative directory inside this run’s exports/')
-        args.result_dir = str(root/'exports'/export_dir)
+
+    if export_name is not None or (export or plots) and args.model is not None:
+        resolve_filename(args.model)
     dataset_path = getattr(args, 'dataset_path', None)
     source = None
     if dataset_path and Path(dataset_path).exists():
@@ -443,24 +488,30 @@ def run_native(raw, root, stage, validate_only, summary, *, measured_count=None,
                           origin=origin, headers=headers, backend=backend, sample_workers=sample_workers):
         report = NativeReport(root, artifacts, setup['options'])
         args.save_result = args.append_result = False
+        discover_name = (export or plots) and export_name is None
+        if discover_name:
+            discover = serve.get_first_model_from_server
+
+            async def discover_model(*call_args, **kwargs):
+                model = await discover(*call_args, **kwargs)
+                resolve_filename(model[1])
+                return model
+
+            serve.get_first_model_from_server = discover_model
         if plots:
-            # The suite commits the JSON after measurement. Upstream still needs
-            # the validated output path to write its plots during measurement.
-            filename = serve.compute_result_filename
             def plot_filename(namespace, model_id, label, current_dt):
-                from copy import copy
-                plotting = copy(namespace)
-                plotting.save_result = options['save_result']
-                plotting.append_result = options['append_result']
-                plotting.result_filename = export_name
-                return filename(plotting, model_id, label, current_dt)
+                directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+                return str(directory/export_name)
+
             serve.compute_result_filename = plot_filename
         try:
             with redirect_stdout(report), redirect_stderr(ProgressStream(sys.stderr)):
                 result = serve.main(args)
         finally:
             if plots:
-                serve.compute_result_filename = filename
+                serve.compute_result_filename = native_filename
+            if discover_name:
+                serve.get_first_model_from_server = discover
             report.close()
             args.save_result, args.append_result = options['save_result'], options['append_result']
         status = archive_measurement(serve, args, root, result, counts, artifacts, summary,
@@ -707,20 +758,6 @@ class NativeReport:
         if self.file:
             self.file.close()
             Path(self.file.name).unlink(missing_ok=True)
-
-
-def export_filename(args):
-    name = args.result_filename
-    if name is None:
-        label = args.label or args.backend
-        concurrency = '' if args.max_concurrency is None else f'-concurrency{args.max_concurrency}'
-        traffic = (f'ramp-up-{args.ramp_up_strategy}-{args.ramp_up_start_rps}qps-{args.ramp_up_end_rps}qps'
-                   if args.ramp_up_strategy else f'{args.request_rate}qps')
-        stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
-        name = f'{label}-{traffic}{concurrency}-{args.model.split("/")[-1]}-{stamp}.json'
-    if name in ('', '.', '..') or Path(name).name != name:
-        raise ValueError('result_filename must be a single filename; use result_dir for subdirectories')
-    return name
 
 
 def export_result(serve, path, result, options):

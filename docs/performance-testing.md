@@ -195,7 +195,7 @@ jq -c '.[] | {prompt: (.input + "\n\n" + .instruction + " Just output the code, 
 - name: coding
   bench: [--backend, openai-chat, --endpoint, /v1/chat/completions,
           --dataset-name, custom, --dataset-path, /nas/perf-data/instructcoder-chat/prompts.jsonl,
-          --custom-skip-chat-template, --custom-output-len, "128"]
+          --skip-chat-template, --custom-output-len, "128"]
 ```
 
 0.34.0 对 random 文本会先请求服务的 `/tokenize` 检查客户端与服务端的长度是否一致。服务不提供此路由时，上游打印警告并继续。多 worker 遇到需要随机补 token 的样本时按序回到主进程，短轮次的进程启动开销可能超过节省的采样时间。

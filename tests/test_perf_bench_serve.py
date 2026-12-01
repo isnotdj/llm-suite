@@ -2,6 +2,7 @@ import argparse
 import asyncio
 import errno
 from contextlib import redirect_stderr, redirect_stdout
+from importlib.util import find_spec
 from io import StringIO
 import json
 from pathlib import Path
@@ -15,6 +16,28 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from perf_bench_serve import parse_options
 from run_perf import main
+
+
+@unittest.skipUnless(find_spec('vllm'), 'requires native vLLM')
+class PublishedBenchmarkExamples(unittest.TestCase):
+    def test_chat_coding_profiles_parse_with_native_cli(self):
+        import re
+        import yaml
+        from perf_bench_serve import prepare_argv_config
+
+        repo = Path(__file__).resolve().parents[1]
+        for name in ('docs/performance-testing.md', 'docs/examples/vllm.full.conf', 'workspace/example/.vllm.conf'):
+            with self.subTest(source=name):
+                # Read the copyable YAML, including the commented examples in both configs.
+                source = '\n'.join(line.removeprefix('# ') for line in (repo/name).read_text().splitlines())
+                examples = [yaml.safe_load(block) for block in re.findall(r'bench:\s*(\[[^\]]*\])', source)
+                            if 'instructcoder-chat/prompts.jsonl' in block]
+                self.assertEqual(len(examples), 1)
+                config = prepare_argv_config(dict(bench=['--model', 'fixture'],
+                                                  profiles=[dict(name='coding', bench=examples[0])]))
+                args = config['profiles'][0]['vllm_bench_serve']['_namespace']
+                self.assertEqual((args.dataset_name, args.backend), ('custom', 'openai-chat'))
+                self.assertTrue(args.skip_chat_template)
 
 
 class MockSession:

@@ -125,6 +125,8 @@ execution:
 
 精度评测默认向 stderr 显示各数据集、子集的目标模型生成进度（`target`）。需要裁判模型的科目还会显示评分进度（`judge`）。计数单位是样本，同一条样本的重试或多票评分只计一次。
 
+从 vLLM 0.11 升级已有配置时，将 `--custom-skip-chat-template` 改为 `--skip-chat-template`。0.34 已移除 `sonnet` 数据集及其专用长度参数。
+
 random、random-mm、random-rerank 和 prefix_repetition 由客户端生成样本，须省略 `--dataset-path`。使用 `random-rerank` 并开启 `--no-reranker` 时，`--num-prompts` 和 `--random-batch-size` 都至少为 2。
 timed_trace 使用 `openai` 或 `vllm` completions 后端。
 openai-embeddings-chat、openai-embeddings-clip 和 openai-embeddings-vlm2vec 每次接收一段对话；使用 random 时 batch size 设为 1。

@@ -39,7 +39,7 @@ def raise_error(error):
 def validate_stage_input_options(name, opts):
     dataset = opts['dataset_name']
     if dataset not in ('random', 'random-mm', 'prefix_repetition', 'sharegpt', 'burstgpt',
-                       'custom', 'spec_bench', 'sonnet', 'hf'):
+                       'custom', 'spec_bench', 'hf'):
         raise ValueError(f'{name}: {dataset} requires single-run mode until its inputs can be snapshotted')
     if opts.get('trust_remote_code'):
         raise ValueError(f'{name}: custom tokenizer code requires single-run mode')

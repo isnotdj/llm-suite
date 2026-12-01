@@ -21,7 +21,7 @@ class NativeStages(unittest.TestCase):
         self.enterContext(patch.dict(sys.modules, {'vllm.utils.argparse_utils': SimpleNamespace(FlexibleArgumentParser=argparse.ArgumentParser)}))
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(temporary.name).resolve()
         self.file = self.root/'plan.json'
         tokenizer = self.root/'tokenizer'
         tokenizer.mkdir()

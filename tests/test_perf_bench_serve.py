@@ -85,6 +85,23 @@ class NativeBenchmarkTests(unittest.TestCase):
             self.assertEqual(summary['overall_status'], 'failed')
             self.assertEqual(summary['errors'][0]['detail'], 'archive write failed')
 
+    def test_missing_single_plot_keeps_measurement_and_fails_export(self):
+        from perf_bench_serve import archive_measurement
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            counts = dict(selected=1, dispatched=1, successful=1)
+            artifacts = dict(report='complete')
+            summary = dict(artifacts=artifacts, requests=counts)
+            result = dict(completed=1)
+            with self.assertRaises(FileNotFoundError):
+                archive_measurement(None, SimpleNamespace(result_dir=directory), root, result, counts,
+                                    artifacts, summary, {}, False, 'raw.json', True, None,
+                                    [root/'raw.timeline.html'])
+            self.assertEqual(summary['measurement_status'], 'complete')
+            self.assertEqual(artifacts['export'], 'failed')
+            self.assertNotIn('export_path', summary)
+            self.assertEqual(json.loads((root/'vllm-result.json').read_text()), result)
+
     def test_stdout_disconnect_preserves_report(self):
         from perf_bench_serve import NativeReport
 

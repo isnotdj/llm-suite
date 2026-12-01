@@ -485,8 +485,10 @@ def run_native(raw, root, stage, validate_only, summary, *, measured_count=None,
     # Capture the official generator before installing the plot hook.
     native_filename = getattr(serve, 'compute_result_filename', None)
 
+    plot_paths = []
+
     def resolve_filename(model_id):
-        nonlocal export_name
+        nonlocal export_name, plot_paths
         if export_name is None:
             naming = copy(args)
             naming.result_dir = None
@@ -495,9 +497,10 @@ def run_native(raw, root, stage, validate_only, summary, *, measured_count=None,
             export_name = native_filename(naming, model_id, args.label, stamp)
         if export_name in ('', '.', '..') or Path(export_name).name != export_name:
             raise ValueError('result_filename must be a single filename; use result_dir for subdirectories')
+        primary = directory/export_name
+        plot_paths = [primary.with_suffix(suffix) for suffix in plots]
         if single and (export or plots):
-            primary = directory/export_name
-            for path in [primary, primary.with_suffix('.pytorch.json'), *(primary.with_suffix(s) for s in plots)]:
+            for path in [primary, primary.with_suffix('.pytorch.json'), *plot_paths]:
                 if path in reserved or path.is_symlink() or path.exists():
                     raise ValueError(f'Native export destination is reserved or already exists: {path}')
 
@@ -522,10 +525,8 @@ def run_native(raw, root, stage, validate_only, summary, *, measured_count=None,
         options['header'] = list(headers)
     setup = dict(mode='vllm_bench_serve', vllm_version=installed, api_key_env='OPENAI_API_KEY',
                  options=options, sample_workers=sample_workers)
-    plot_paths = []
     if measured_count is not None and (export or plots):
-        primary = Path(args.result_dir)/export_name
-        plot_paths = [primary.with_suffix(suffix) for suffix in plots]
+        primary = directory/export_name
         if plot_paths:
             setup['plot_exports'] = [str(path.relative_to(root)) for path in plot_paths]
         setup['primary_export'] = str((primary if export else plot_paths[0]).relative_to(root))
@@ -537,7 +538,7 @@ def run_native(raw, root, stage, validate_only, summary, *, measured_count=None,
         summary['setup_signature'] = artifact_signature(root/'setup.json')
     counts = dict(selected=None, dispatched=0, successful=0)
     artifacts = dict(report='not_generated', result='not_generated',
-                     export='not_generated' if export else 'not_requested')
+                     export='not_generated' if export or plots else 'not_requested')
     summary.update(requests=counts, artifacts=artifacts, traffic_status='not_started')
     if validate_only:
         return 'validated'
@@ -616,8 +617,8 @@ def archive_measurement(serve, args, root, result, counts, artifacts, summary, o
         path.parent.mkdir(parents=True, exist_ok=True)
         files = export_result(serve, path, result, options) if export else []
         files.extend(plot_paths)
+        summary['export_files'] = {str(f.relative_to(root)): artifact_signature(f) for f in files}
         if measured_count is not None:
-            summary['export_files'] = {str(f.relative_to(root)): artifact_signature(f) for f in files}
             summary['export_manifest_sha256'] = export_manifest_checksum(summary)
         artifacts['export'] = 'complete'
         summary['export_path'] = str(files[0])

@@ -105,7 +105,18 @@ def main():
             single_dir = next((root/'single').iterdir())
             assert json.loads((single_dir/'setup.json').read_text())['options']['random_input_len'] == 48
             saved = next((single_dir/'exports').glob('*discovered-model*.json'))
-            assert saved.with_suffix('.timeline.html').is_file(), saved
+            timeline = saved.with_suffix('.timeline.html')
+            assert summary['artifacts']['export'] == 'complete', summary
+            assert set(summary['export_files']) == {str(p.relative_to(single_dir)) for p in (saved, timeline)}
+            assert timeline.is_file(), timeline
+            write(cfg, dict(vllm_bench_serve=dict(single, save_result=False, num_warmups=0, num_prompts=1)))
+            subprocess.run([sys.executable, str(REPO/'scripts/run_perf.py'), '--config', str(cfg),
+                            '--output', str(root/'plot-only')], env=env, check=True, timeout=180)
+            plotted_dir = next((root/'plot-only').iterdir())
+            plotted = json.loads((plotted_dir/'summary.json').read_text())
+            timeline = next((plotted_dir/'exports').glob('*.timeline.html'))
+            assert plotted['artifacts']['export'] == 'complete' and Path(plotted['export_path']) == timeline
+            assert list(plotted['export_files']) == [str(timeline.relative_to(plotted_dir))]
             rerank = dict(model='fixture', tokenizer=str(root/'discovered-model'), base_url=base,
                           backend='vllm-rerank', endpoint='/v1/rerank', dataset_name='random-rerank',
                           random_batch_size=4, num_prompts=4, random_input_len=32)

@@ -308,6 +308,10 @@ def validate_request_mode(args, *, staged):
                                    not args.request_id_prefix.isprintable() or args.request_id_prefix[0] == ' '):
         raise ValueError('--request-id-prefix must form a printable ASCII header without leading whitespace')
     num_prompts = getattr(args, 'num_prompts', None)
+    if args.dataset_name == 'random-rerank' and args.no_reranker and (
+            num_prompts <= 1 or args.random_batch_size <= 1):
+        raise ValueError('random-rerank with --no-reranker requires --num-prompts and --random-batch-size '
+                         f'both above 1 (got --num-prompts={num_prompts}, --random-batch-size={args.random_batch_size})')
     # These native samplers interpret a nonpositive count as all records.
     full_dataset = args.dataset_name in ('custom', 'custom_audio', 'custom_image', 'spec_bench', 'speed_bench')
     if num_prompts is not None and num_prompts <= 0 and (staged or not full_dataset):

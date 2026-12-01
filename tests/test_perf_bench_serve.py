@@ -42,6 +42,7 @@ def register(parser):
                         random_mm_bucket_config={(32, 32, 1): 1.0},
                         random_mm_base_items_per_request=1, random_mm_num_mm_items_range_ratio=0.0)
     parser.add_argument('--request-id-prefix', default='benchmark-serving')
+    parser.add_argument('--no-reranker', action='store_true')
     parser.add_argument('--random-batch-size', type=int, default=1)
     parser.add_argument('--base-url')
     parser.add_argument('--host', default='127.0.0.1')
@@ -451,6 +452,23 @@ class NativeBenchmarkTests(unittest.TestCase):
                 else:
                     with self.assertRaisesRegex(ValueError, 'at least one document'):
                         validate_request_mode(args, staged=False)
+
+    def test_random_rerank_without_reranker(self):
+        from perf_bench_serve import validate_request_mode
+        parser = argparse.ArgumentParser()
+        register(parser)
+        args = parser.parse_args(['--model', 'mock', '--base-url', 'http://localhost', '--dataset-name',
+                                  'random-rerank', '--backend', 'vllm-rerank', '--endpoint', '/v1/rerank'])
+        args.num_prompts = 1
+        self.assertEqual(validate_request_mode(args, staged=False), 'vllm-rerank')
+        args.no_reranker = True
+        for count, size in ((4, 1), (1, 4), (1, 1), (0, 2), (2, 0)):
+            args.num_prompts, args.random_batch_size = count, size
+            with self.subTest(count=count, size=size), self.assertRaisesRegex(
+                    ValueError, f'got --num-prompts={count}, --random-batch-size={size}'):
+                validate_request_mode(args, staged=False)
+        args.num_prompts = args.random_batch_size = 2
+        self.assertEqual(validate_request_mode(args, staged=False), 'vllm-rerank')
 
     def test_trace_backend_and_archived_eos(self):
         from perf_bench_serve import prepare_argv_config, run_native

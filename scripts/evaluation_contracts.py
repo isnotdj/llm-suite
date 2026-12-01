@@ -1,5 +1,6 @@
 """Pure validation rules shared by preparation, scoring and recovery."""
 import json
+import posixpath
 
 OPENCOMPASS_CONFIGS = {
     'ceval': 'ceval/ceval_gen_5f30c7.py',
@@ -132,34 +133,44 @@ class IncompleteSubsets(ValueError):
         self.failures = failures
 
 
-def dataset_namespace(label):
-    """Return the dataset in a qualified label or run-relative artifact path."""
-    if isinstance(label, str):
-        prefix, separator, _ = label.partition('/')
-        if separator and prefix in ACCURACY_DATASETS:
-            return prefix
-    return None
+def metric_fields(row):
+    """Read current and historical columns, including partial rows for error attribution."""
+    if isinstance(row, list):
+        return dict(zip(METRIC_FIELDS, row))
+    if isinstance(row, dict):
+        return row
+    raise ValueError('expected a metric object or a 5- or 6-column row')
+
+
+def metric_owner_claims(fields):
+    """Yield owner evidence in archive attribution order, without changing reported labels."""
+    if 'run_dataset' in fields:
+        yield 'run_dataset', fields['run_dataset']
+    dataset = fields.get('dataset')
+    if isinstance(dataset, str):
+        prefix = dataset.partition('/')[0]
+        if prefix in ACCURACY_DATASETS:
+            yield 'dataset', prefix
+    source = fields.get('source')
+    if isinstance(source, str) and not posixpath.isabs(source):
+        prefix = posixpath.normpath(source).partition('/')[0]
+        if prefix in ACCURACY_DATASETS:
+            yield 'source', prefix
 
 
 def metric_row(name, row, *, archived_summary=False):
     """Validate one publishable score and normalize historical positional rows."""
-    if isinstance(row, list) and len(row) in (5, 6):
-        row = dict(zip(METRIC_FIELDS, row))
-    if not isinstance(row, dict):
+    if isinstance(row, list) and len(row) not in (5, 6):
         raise ValueError('expected a metric object or a 5- or 6-column row')
+    row = metric_fields(row)
     for key in ('dataset', 'metric', 'source', 'framework', 'scoring_protocol'):
         if key not in row and (key in ('framework', 'scoring_protocol') or (archived_summary and key == 'source')):
             continue
         if not isinstance(row.get(key), str) or not row[key].strip():
             raise ValueError(f'missing or invalid {key}')
-    if row.get('run_dataset', name) != name:
-        raise ValueError('inconsistent metric dataset owner')
-    # Only a registered namespace is an owner claim. Historical subsets
-    # include unqualified names ("full") and relative names ("en/format").
-    for field in ('dataset', 'source'):
-        prefix = dataset_namespace(row.get(field))
-        if prefix is not None and prefix != name:
-            raise ValueError(f'metric {field} prefix {prefix} conflicts with owner {name}')
+    for field, owner in metric_owner_claims(row):
+        if owner != name:
+            raise ValueError(f'metric {field} conflicts with owner {name}')
     if type(row.get('value')) not in (int, float):
         raise ValueError('expected a numeric score')
     checked_score(name, row['metric'], row['value'])

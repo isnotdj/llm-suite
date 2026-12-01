@@ -88,7 +88,13 @@ def parse_options(parser, options):
         if action.nargs == 0:
             if not isinstance(value, bool):
                 raise ValueError(f'{flag} requires a JSON boolean')
-            if value:
+            if isinstance(action, argparse.BooleanOptionalAction):
+                positive = '--' + flag.removeprefix('--').removeprefix('no-')
+                negative = '--no-' + positive[2:]
+                if positive in supplied and negative in supplied:
+                    raise ValueError(f'Specify only one of {positive} and {negative}')
+                argv.append(flag if value else (negative if flag == positive else positive))
+            elif value:
                 argv.append(flag)
         elif action.nargs in ('+', '*'):
             if not isinstance(value, list) or any(not isinstance(v, str) for v in value):
@@ -253,13 +259,34 @@ def prepare_benchmark_address(args):
     return origin
 
 
+POOLING_PATHS = {
+    'openai-embeddings': '/embeddings', 'openai-embeddings-chat': '/embeddings',
+    'openai-embeddings-clip': '/embeddings', 'openai-embeddings-vlm2vec': '/embeddings',
+    'infinity-embeddings': '/embeddings', 'infinity-embeddings-clip': '/embeddings',
+    'vllm-pooling': '/pooling', 'vllm-rerank': '/rerank',
+}
+
+
+GENERATION_PATHS = {
+    'openai': ('/completions',), 'vllm': ('/completions',),
+    'openai-chat': ('/chat/completions',), 'openai-audio': ('/transcriptions', '/translations'),
+    'openai-responses': ('/responses',),
+}
+
+
 def validate_request_mode(args, *, staged):
-    # Preserve the legacy endpoint-based selection for existing configurations.
-    url = args.base_url + args.endpoint
-    embeddings = url.endswith('/v1/embeddings')
-    pooling = 'embeddings' in args.backend or args.backend in ('vllm-pooling', 'vllm-rerank')
-    if staged and (embeddings or pooling):
+    path = urlsplit(args.base_url + args.endpoint).path
+    backend = args.backend
+    # Older configs select embeddings via the endpoint and a generation backend.
+    if path.endswith('/v1/embeddings') and backend not in POOLING_PATHS:
+        backend = 'openai-embeddings'
+    pooling = backend in POOLING_PATHS
+    if staged and pooling:
         raise ValueError('Staged benchmarks require generation requests; use single-run mode for embeddings')
+    if pooling and args.goodput:
+        raise ValueError('--goodput requires generation requests')
+    if getattr(args, 'self_timed', None) is not None and args.dataset_name != 'timed_trace':
+        raise ValueError('--self-timed/--no-self-timed requires timed_trace')
     if args.request_id_prefix and (not args.request_id_prefix.isascii() or
                                    not args.request_id_prefix.isprintable() or args.request_id_prefix[0] == ' '):
         raise ValueError('--request-id-prefix must form a printable ASCII header without leading whitespace')
@@ -284,10 +311,10 @@ def validate_request_mode(args, *, staged):
             raise ValueError('Random input and prefix lengths must be nonnegative and output length must be positive')
     if args.random_batch_size < 1:
         raise ValueError('--random-batch-size must be a positive integer')
-    if args.random_batch_size > 1 and not (embeddings and args.dataset_name == 'random'
-                                           or args.dataset_name == 'random-rerank' and pooling):
-        raise ValueError('--random-batch-size above 1 requires random embeddings')
-    if args.dataset_name == 'random-mm' and (embeddings or args.backend != 'openai-chat'):
+    if args.random_batch_size > 1 and not (pooling and (
+            args.dataset_name == 'random-rerank' or args.dataset_name == 'random' and backend != 'vllm-rerank')):
+        raise ValueError('--random-batch-size above 1 requires a batched pooling workload')
+    if args.dataset_name == 'random-mm' and backend != 'openai-chat':
         raise ValueError('random-mm requires the openai-chat backend')
     if args.dataset_name == 'random-mm':
         from vllm.benchmarks.datasets import RandomMultiModalDataset
@@ -306,30 +333,18 @@ def validate_request_mode(args, *, staged):
         from vllm.benchmarks.datasets import ASRDataset
         audio_input = any(value in ASRDataset.SUPPORTED_DATASET_PATHS
                           for value in (args.hf_name, args.dataset_path))
-    if audio_input != (args.backend == 'openai-audio' and not embeddings):
+    if audio_input != (backend == 'openai-audio'):
         raise ValueError('Audio requests require the openai-audio backend and an ASR dataset')
-    if embeddings:
-        if args.goodput:
-            raise ValueError('--goodput requires generation requests')
-        return args.backend if pooling else 'openai-embeddings'
-    path = urlsplit(url).path
-    if args.backend in ('openai', 'vllm') and path.endswith('/chat/completions'):
-        raise ValueError(f'{args.backend} sends prompt to /completions; use openai-chat for /chat/completions')
-    suffixes = {
-        'openai': ('/completions',), 'vllm': ('/completions',),
-        'openai-chat': ('/chat/completions',),
-        'openai-audio': ('/transcriptions', '/translations'),
-        'openai-responses': ('/responses',), 'vllm-pooling': ('/pooling',), 'vllm-rerank': ('/rerank',),
-        **{name: ('/embeddings',) for name in ('openai-embeddings', 'openai-embeddings-chat',
-           'openai-embeddings-clip', 'openai-embeddings-vlm2vec', 'infinity-embeddings', 'infinity-embeddings-clip')},
-    }[args.backend]
+    if backend in ('openai', 'vllm') and path.endswith('/chat/completions'):
+        raise ValueError(f'{backend} sends prompt to /completions; use openai-chat for /chat/completions')
+    suffixes = (POOLING_PATHS[backend],) if pooling else GENERATION_PATHS[backend]
     if not path.endswith(suffixes):
-        raise ValueError(f'{args.backend} benchmark URL must end with {" or ".join(suffixes)}')
-    return args.backend
+        raise ValueError(f'{backend} benchmark URL must end with {" or ".join(suffixes)}')
+    return backend
 
 
 def prepare_percentiles(args, *, staged):
-    default = 'e2el' if ('embeddings' in args.backend or args.backend in ('vllm-pooling', 'vllm-rerank')) else 'ttft,tpot,itl'
+    default = 'e2el' if args.backend in POOLING_PATHS else 'ttft,tpot,itl'
     metrics = [name.strip() for name in (args.percentile_metrics or default).split(',')]
     allowed = {'ttft', 'tpot', 'itl', 'e2el', 'client_queue_time', 'e2el_including_client_queue'}
     if set(metrics) - allowed:
@@ -473,8 +488,13 @@ def run_native(raw, root, stage, validate_only, summary, *, measured_count=None,
         options['header'] = list(headers)
     setup = dict(mode='vllm_bench_serve', vllm_version=installed, api_key_env='OPENAI_API_KEY',
                  options=options, sample_workers=sample_workers)
-    if measured_count is not None and export:
-        setup['primary_export'] = str((Path(args.result_dir)/export_name).relative_to(root))
+    plot_paths = []
+    if measured_count is not None and (export or plots):
+        primary = Path(args.result_dir)/export_name
+        plot_paths = [primary.with_suffix(suffix) for suffix in plots]
+        if plot_paths:
+            setup['plot_exports'] = [str(path.relative_to(root)) for path in plot_paths]
+        setup['primary_export'] = str((primary if export else plot_paths[0]).relative_to(root))
         setup['export_manifest_format'] = 'sha256-v1'
     if options.get('metadata'):
         setup['options'] = dict(options, metadata=['[REDACTED]'] * len(options['metadata']))
@@ -525,12 +545,13 @@ def run_native(raw, root, stage, validate_only, summary, *, measured_count=None,
             report.close()
             args.save_result, args.append_result = options['save_result'], options['append_result']
         status = archive_measurement(serve, args, root, result, counts, artifacts, summary,
-                                     options, export, export_name, single, measured_count)
+                                     options, export, export_name, single, measured_count, plot_paths)
     return status
 
 
 def archive_measurement(serve, args, root, result, counts, artifacts, summary, options,
-                        export, export_name, single, measured_count):
+                        export, export_name, single, measured_count, plot_paths=()):
+    publish = bool(export or plot_paths)
     traffic_status = 'failed'
     selected, sent, successful = counts['selected'], counts['dispatched'], counts['successful']
     consistent = (selected is not None and 0 <= successful <= sent <= selected
@@ -559,10 +580,10 @@ def archive_measurement(serve, args, root, result, counts, artifacts, summary, o
         summary['request_count_status'] = 'final'
     if measured_count is not None or single:
         summary['measurement_status'] = traffic_status
-        summary['overall_status'] = 'export_pending' if export else traffic_status
-        artifacts['export'] = 'pending' if export else 'not_requested'
+        summary['overall_status'] = 'export_pending' if publish else traffic_status
+        artifacts['export'] = 'pending' if publish else 'not_requested'
         atomic_json(root/'summary.json', summary)
-    if export:
+    if publish:
         artifacts['export'] = 'failed'
         if single:
             summary['export_dir'] = args.result_dir
@@ -570,14 +591,15 @@ def archive_measurement(serve, args, root, result, counts, artifacts, summary, o
             (root/'exports').mkdir(mode=0o700, exist_ok=True)
         path = Path(args.result_dir)/export_name
         path.parent.mkdir(parents=True, exist_ok=True)
-        files = export_result(serve, path, result, options)
+        files = export_result(serve, path, result, options) if export else []
+        files.extend(plot_paths)
         if measured_count is not None:
             summary['export_files'] = {str(f.relative_to(root)): artifact_signature(f) for f in files}
             summary['export_manifest_sha256'] = export_manifest_checksum(summary)
         artifacts['export'] = 'complete'
-        summary['export_path'] = str(path)
+        summary['export_path'] = str(files[0])
     if measured_count is not None:
-        if export:
+        if publish:
             summary['overall_status'] = traffic_status
             atomic_json(root/'summary.json', summary)
         return traffic_status

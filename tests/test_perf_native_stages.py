@@ -40,6 +40,8 @@ class NativeStages(unittest.TestCase):
         def parser(p):
             register(p)
             p.add_argument('--metadata', nargs='*')
+            p.add_argument('--plot-timeline', action='store_true')
+            p.add_argument('--plot-dataset-stats', action='store_true')
             p.add_argument('--dataset-path')
             p.add_argument('--tokenizer')
             for key in ('num-prompts', 'ready-check-timeout-sec', 'prefix-repetition-num-prefixes'):
@@ -64,6 +66,12 @@ class NativeStages(unittest.TestCase):
             count = args.num_prompts - int(self.short_sample and phase != 'connectivity')
             samples = serve.get_samples(count)
             result = asyncio.run(serve.benchmark(samples))
+            if args.plot_timeline or args.plot_dataset_stats:
+                plot = Path(serve.compute_result_filename(args, args.model, None, None))
+                if args.plot_timeline:
+                    plot.with_suffix('.timeline.html').write_text('timeline')
+                if args.plot_dataset_stats:
+                    plot.with_suffix('.dataset_stats.png').write_bytes(b'stats')
             if not args.save_detailed:
                 result.pop('output_lens')
             print('============= Serving Benchmark Result =============')
@@ -1095,6 +1103,27 @@ class NativeStages(unittest.TestCase):
                 points = summary['profiles']['tiny']['runs']
                 self.assertEqual(points[1]['status'], 'invalid_stage_record')
                 self.assertTrue(all(p['status'] == 'complete' for p in points if p != points[1]))
+
+    def check_plot_rebuild(self, save):
+        self.cfg['vllm_bench_serve'].update(save_result=save, result_filename='raw.json',
+                                           plot_timeline=True, plot_dataset_stats=True)
+        self.assertEqual(self.launch('--stage', 'connectivity'), 0)
+        folder = self.output()/'tiny/connectivity/exports'
+        self.assertEqual((folder/'raw.json').exists(), save)
+        for expected in ('verified', 'corrupt', 'missing'):
+            point = self.rebuild_state()['profiles']['tiny']['runs'][0]
+            self.assertEqual((point['export_integrity'], point['measurement_status']), (expected, 'complete'))
+            if expected == 'verified':
+                (folder/'raw.timeline.html').write_text('changed')
+            elif expected == 'corrupt':
+                (folder/'raw.timeline.html').write_text('timeline')
+                (folder/'raw.dataset_stats.png').unlink()
+
+    def test_plot_only_export_rebuild(self):
+        self.check_plot_rebuild(False)
+
+    def test_plot_and_json_export_rebuild(self):
+        self.check_plot_rebuild(True)
 
     def test_export_integrity_after_archive_move_change_and_loss(self):
         self.cfg['vllm_bench_serve'].update(save_result=True, result_dir='nested', result_filename='raw.json')

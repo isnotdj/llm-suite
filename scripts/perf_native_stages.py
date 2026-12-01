@@ -314,6 +314,8 @@ def export_integrity(folder, child, schema, setup):
                    else historical_primary_export(folder, setup['options'], child))
         if not isinstance(primary, str) or primary not in files:
             return 'invalid'
+        if any(name not in files for name in setup.get('plot_exports', [])):
+            return 'invalid'
         if 'export_manifest_format' in setup and (
                 setup['export_manifest_format'] != 'sha256-v1' or
                 child.get('export_manifest_sha256') != export_manifest_checksum(child)):
@@ -438,7 +440,7 @@ def read_round(root, entry, plan, selection=None):
         record['setup_integrity'] = setup_integrity
         if setup is not None:
             options = setup['options']
-            requested = options['save_result'] or options['append_result']
+            requested = options['save_result'] or options['append_result'] or bool(setup.get('plot_exports'))
             record['export_requested'] = requested
             export_state = child['artifacts']['export']
             if not requested:

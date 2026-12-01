@@ -20,6 +20,13 @@ async def models():
     stats['discoveries'] = stats.get('discoveries', 0) + 1
     return {'data': [{'id': 'served', 'root': 'mock/discovered-model'}]}
 
+@app.post('/pooling')
+async def pooling(request: Request):
+    body = await request.json()
+    assert len(body['input']) == 2 and all(isinstance(prompt, str) for prompt in body['input'])
+    return {'usage': {'prompt_tokens': 64}}
+
+
 @app.post('/v1/rerank')
 async def rerank(request: Request):
     body = await request.json()

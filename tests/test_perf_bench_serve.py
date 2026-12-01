@@ -353,6 +353,35 @@ class NativeBenchmarkTests(unittest.TestCase):
                             else:
                                 self.assertEqual(run_native(raw, Path(tmp), 'all', True, {}), 'validated')
 
+    def test_boolean_optional_preserves_explicit_false(self):
+        parser = argparse.ArgumentParser()
+        parser.add_argument('--self-timed', action=argparse.BooleanOptionalAction)
+        for options, expected in (({}, None), ({'self_timed': False}, False), ({'self_timed': True}, True),
+                                  ({'no_self_timed': True}, False), ({'no_self_timed': False}, True)):
+            self.assertIs(parse_options(parser, options).self_timed, expected)
+        with self.assertRaisesRegex(ValueError, 'only one'):
+            parse_options(parser, {'self_timed': True, 'no_self_timed': True})
+
+    def test_pooling_uses_effective_backend_for_validation(self):
+        from perf_bench_serve import validate_request_mode
+        parser = argparse.ArgumentParser()
+        register(parser)
+        for backend, path, size, expected in (
+                ('openai', '/v1/embeddings', 2, 'openai-embeddings'),
+                ('openai-embeddings', '/gateway/embeddings', 2, 'openai-embeddings'),
+                ('vllm-pooling', '/pooling', 2, 'vllm-pooling'),
+                ('vllm-pooling', '/v1/embeddings', 1, None),
+                ('vllm-rerank', '/v1/embeddings', 1, None)):
+            with self.subTest(backend=backend, path=path):
+                args = parser.parse_args(['--model', 'mock', '--dataset-name', 'random', '--base-url',
+                                          'http://localhost', '--backend', backend, '--endpoint', path,
+                                          '--random-batch-size', str(size)])
+                if expected:
+                    self.assertEqual(validate_request_mode(args, staged=False), expected)
+                else:
+                    with self.assertRaisesRegex(ValueError, 'URL must end'):
+                        validate_request_mode(args, staged=False)
+
     def test_goodput_and_random_batch_modes(self):
         from perf_bench_serve import prepare_argv_config, run_native
 

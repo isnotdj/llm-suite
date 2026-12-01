@@ -111,6 +111,13 @@ def main():
                             '--output', str(root/'rerank')], env=env, check=True, timeout=180)
             ranked = json.loads(next((root/'rerank').glob('*/summary.json')).read_text())
             assert ranked['requests'] == dict(selected=1, dispatched=1, successful=1), ranked
+            pooling = dict(rerank, backend='vllm-pooling', endpoint='/pooling', dataset_name='random',
+                           random_batch_size=2, ready_check_timeout_sec=0)
+            write(cfg, dict(vllm_bench_serve=pooling))
+            subprocess.run([sys.executable, str(REPO/'scripts/run_perf.py'), '--config', str(cfg),
+                            '--output', str(root/'pooling')], env=env, check=True, timeout=180)
+            pooled = json.loads(next((root/'pooling').glob('*/summary.json')).read_text())
+            assert pooled['requests'] == dict(selected=2, dispatched=2, successful=2), pooled
             write(root/'verification.json', dict(counts=measured, server=stats))
         finally:
             server.terminate()

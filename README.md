@@ -151,7 +151,7 @@ python3 scripts/prepare_fat_tokenizers.py \
   --output /tmp/vllm-suite-tokenizers
 ```
 
-使用支持命名构建上下文、能读取本地镜像的 Docker BuildKit 构建器。
+使用支持命名构建上下文、能读取本地镜像的 Docker BuildKit 构建器。每次发布都从当前源码构建 `suite-core`，再以该 core 生成 fat 镜像。精度数据、tokenizer、ShareGPT 和 InstructCoder 在独立阶段离线校验，最终镜像只继承 core 的层并复制四组校验后的资源。
 
 ```bash
 docker build --platform linux/amd64 --target suite-core -t vllm-suite:core .
@@ -160,6 +160,7 @@ docker build --platform linux/amd64 -f Dockerfile.datasets --build-arg SUITE_IMA
   --build-context perf-data=/mnt/team-data/perf-data \
   --build-context tokenizer-data=/tmp/vllm-suite-tokenizers \
   -t vllm-suite:datasets .
+docker image inspect --format '{{len .RootFS.Layers}} layers' vllm-suite:core vllm-suite:datasets
 docker save -o vllm-suite-datasets.tar vllm-suite:datasets
 ```
 

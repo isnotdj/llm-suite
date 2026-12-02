@@ -1,13 +1,17 @@
 # Build on the locally built suite image. Supply the three named input contexts
 # documented in README.md. COPY only the supported dataset paths.
-ARG SUITE_IMAGE=vllm-suite:latest
-FROM ${SUITE_IMAGE} AS ceval-data
+ARG SUITE_IMAGE=vllm-suite:core
+FROM ${SUITE_IMAGE} AS clean-core
+RUN if [ -e /nas/ceval-exam ] || [ -e /opt/tokenizers ]; then \
+        echo "Build the fat image FROM the suite-core target. The selected base already contains bundled data." >&2; exit 1; \
+    fi
+
+FROM clean-core AS ceval-data
 
 COPY docs/ceval-617524a.sha256 /opt/evaluation/docs/
 RUN --network=none --mount=type=bind,from=accuracy-data,source=/ceval-exam,target=/mnt/ceval-input,ro \
     set -eu; \
     manifest=/opt/evaluation/docs/ceval-617524a.sha256; \
-    rm -rf /nas/ceval-exam; \
     mkdir -p /nas/ceval-exam; \
     cd /nas/ceval-exam; \
     while read -r digest relative_path; do \
@@ -15,7 +19,7 @@ RUN --network=none --mount=type=bind,from=accuracy-data,source=/ceval-exam,targe
     done < "$manifest"; \
     sha256sum --check --strict "$manifest"
 
-FROM ceval-data AS datasets
+FROM ceval-data AS accuracy-checked
 
 COPY --from=accuracy-data /logiqa-zh/zh_train.txt /logiqa-zh/zh_eval.txt /logiqa-zh/zh_test.txt /nas/logiqa-zh/
 COPY --from=accuracy-data /mathbench_v1/ /nas/mathbench_v1/
@@ -34,28 +38,38 @@ RUN --network=none --mount=type=tmpfs,target=/tmp \
     && jq '.datasets = ["followbench"] | .followbench.language = "zh"' /opt/evaluation/suite.example.json > /tmp/followbench-zh.json \
     && eval-suite --config /tmp/followbench-zh.json --output /tmp/check --validate-only
 
+FROM clean-core AS tokenizers-checked
 COPY --from=tokenizer-data /deepseek-v4.1-flash-1017/ /opt/tokenizers/deepseek-v4.1-flash-1017/
 COPY --from=tokenizer-data /qwen3.8-flash-next/ /opt/tokenizers/qwen3.8-flash-next/
 COPY --from=tokenizer-data /glm-5.3-flash/ /opt/tokenizers/glm-5.3-flash/
-COPY scripts/prepare_fat_tokenizers.py /opt/evaluation/scripts/
 RUN --network=none --mount=type=tmpfs,target=/tmp \
     find /opt/tokenizers -type d -exec chmod 0755 {} + \
     && find /opt/tokenizers -type f -exec chmod 0644 {} + \
     && python /opt/evaluation/scripts/prepare_fat_tokenizers.py --verify-prepared /opt/tokenizers \
     && setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp HF_HOME=/tmp/huggingface HF_HUB_OFFLINE=1 /opt/native-bench/bin/python -c "from transformers import AutoTokenizer; paths=['deepseek-v4.1-flash-1017','qwen3.8-flash-next','glm-5.3-flash']; tokenizers=[AutoTokenizer.from_pretrained('/opt/tokenizers/'+p,local_files_only=True,trust_remote_code=False) for p in paths]; assert all(t.encode('hello') and t.apply_chat_template([{'role':'user','content':'hello'}],tokenize=False,add_generation_prompt=True) for t in tokenizers)"
 
+FROM tokenizers-checked AS sharegpt-checked
 COPY --from=perf-data /sharegpt/sharegpt.json /nas/perf-data/sharegpt/
-COPY scripts/check_fat_perf_data.py scripts/perf_stage_inputs.py scripts/perf_data.py /opt/evaluation/scripts/
 # Sample each workload with the same adapter and tokenizer as the offline smoke run.
 RUN --network=none --mount=type=tmpfs,target=/tmp \
     export HF_HOME=/tmp/huggingface HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 \
     && /opt/native-bench/bin/python /opt/evaluation/scripts/check_fat_perf_data.py sharegpt
 
+FROM tokenizers-checked AS instructcoder-checked
 COPY --from=perf-data /instructcoder/train.json /nas/perf-data/instructcoder/
 RUN --network=none --mount=type=tmpfs,target=/tmp \
     HF_HOME=/tmp/huggingface HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 \
     /opt/native-bench/bin/python /opt/evaluation/scripts/check_fat_perf_data.py instructcoder
 
+# Publish verified files only. The build and validation stages are cacheable
+# without becoming ancestors of the release image.
+FROM ${SUITE_IMAGE} AS datasets
+ENV DATASET_MAP=/opt/evaluation/dataset-map.default.json
+COPY --link --from=accuracy-checked /nas/ /nas/
+COPY --link --from=accuracy-checked /opt/evaluation/suite.example.json /opt/evaluation/
+COPY --link --from=tokenizers-checked /opt/tokenizers/ /opt/tokenizers/
+COPY --link --from=sharegpt-checked /nas/perf-data/sharegpt/ /nas/perf-data/sharegpt/
+COPY --link --from=instructcoder-checked /nas/perf-data/instructcoder/ /nas/perf-data/instructcoder/
 COPY README.md /opt/evaluation/
 COPY docs/ /opt/evaluation/docs/
 COPY workspace/example/.vllm.conf /workspace/example/.vllm.conf

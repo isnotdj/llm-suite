@@ -41,14 +41,15 @@ def main():
     args = parser.parse_args()
     root = args.output.resolve()
     root.mkdir(parents=True, exist_ok=False)
-    make_tokenizer(root / 'tokenizer')
+    make_tokenizer(root / 'discovered-model')
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
         port = sock.getsockname()[1]
-    env = dict(os.environ, MOCK_TOKENIZER=str(root / 'tokenizer'), TOKENIZERS_PARALLELISM='false')
+    env = dict(os.environ, MOCK_TOKENIZER=str(root / 'discovered-model'), TOKENIZERS_PARALLELISM='false')
     base = f'http://127.0.0.1:{port}'
     config = json.loads((REPO/'perf.example.json').read_text())
-    config['vllm_bench_serve'].update(base_url=base, tokenizer=str(root/'tokenizer'))
+    config['vllm_bench_serve'].update(base_url=base, tokenizer=str(root/'discovered-model'),
+                                     random_range_ratio={'input': '0.25', 'output': '0'})
     config.update(profiles=[{'name':'tiny', 'vllm_bench_serve':{'random_input_len':64,'random_output_len':16}}],
                   concurrency=[1, 2], requests_per_concurrency=2, overload_concurrency=[3], soak_requests=7,
                   slo={'ttft_ms':5000, 'tpot_ms':1000})
@@ -76,13 +77,68 @@ def main():
             measured = [point['expected'] for point in state['runs']]
             assert measured == [1, 2, 4, 3, 3, 3, 7], measured
             for point in state['runs']:
+                setup = json.loads((run/point['result']).with_name('setup.json').read_text())
+                assert setup['options']['ignore_eos'] is True
                 result = json.loads((run/point['result']).read_text())
                 assert result['completed'] == point['expected']
                 assert len(result['generated_texts']) == point['expected']
                 assert 'Serving Benchmark Result' in (run/point['report']).read_text()
             with urllib.request.urlopen(base+'/health') as response:
                 stats = json.load(response)
-            assert stats['requests'] == sum(measured), stats
+            assert stats['ignore_eos'] == stats['requests'] == sum(measured), stats
+            # In 0.34 warmups also receive pbar, including when tqdm is disabled.
+            single = dict(config['vllm_bench_serve'], random_input_len=64, num_prompts=3,
+                          num_warmups=2, disable_tqdm=True, ready_check_timeout_sec=0,
+                          header=['X-Test-Route=single'])
+            del single['model'], single['tokenizer']
+            single.update(save_result=True, plot_timeline=True, input_len=48)
+            write(cfg, dict(sample_workers=2, vllm_bench_serve=single))
+            subprocess.run([sys.executable, str(REPO/'scripts/run_perf.py'), '--config', str(cfg),
+                            '--output', str(root/'single')], env=env, check=True, timeout=180)
+            summary = json.loads(next((root/'single').glob('*/summary.json')).read_text())
+            assert summary['requests'] == dict(selected=3, dispatched=3, successful=3), summary
+            with urllib.request.urlopen(base+'/health') as response:
+                single_stats = json.load(response)
+            assert single_stats['requests'] - stats['requests'] == 5, single_stats
+            assert single_stats['routed'] == 5 and single_stats['tokenize_routed'] == 1, single_stats
+            assert single_stats['discoveries'] == 1, single_stats
+            single_dir = next((root/'single').iterdir())
+            assert json.loads((single_dir/'setup.json').read_text())['options']['random_input_len'] == 48
+            saved = next((single_dir/'exports').glob('*discovered-model*.json'))
+            timeline = saved.with_suffix('.timeline.html')
+            assert summary['artifacts']['export'] == 'complete', summary
+            assert set(summary['export_files']) == {str(p.relative_to(single_dir)) for p in (saved, timeline)}
+            assert timeline.is_file(), timeline
+            write(cfg, dict(vllm_bench_serve=dict(single, save_result=False, num_warmups=0, num_prompts=1)))
+            subprocess.run([sys.executable, str(REPO/'scripts/run_perf.py'), '--config', str(cfg),
+                            '--output', str(root/'plot-only')], env=env, check=True, timeout=180)
+            plotted_dir = next((root/'plot-only').iterdir())
+            plotted = json.loads((plotted_dir/'summary.json').read_text())
+            timeline = next((plotted_dir/'exports').glob('*.timeline.html'))
+            assert plotted['artifacts']['export'] == 'complete' and Path(plotted['export_path']) == timeline
+            assert list(plotted['export_files']) == [str(timeline.relative_to(plotted_dir))]
+            rerank = dict(model='fixture', tokenizer=str(root/'discovered-model'), base_url=base,
+                          backend='vllm-rerank', endpoint='/v1/rerank', dataset_name='random-rerank',
+                          random_batch_size=4, num_prompts=4, random_input_len=32)
+            write(cfg, dict(vllm_bench_serve=rerank))
+            subprocess.run([sys.executable, str(REPO/'scripts/run_perf.py'), '--config', str(cfg),
+                            '--output', str(root/'rerank')], env=env, check=True, timeout=180)
+            ranked = json.loads(next((root/'rerank').glob('*/summary.json')).read_text())
+            assert ranked['requests'] == dict(selected=1, dispatched=1, successful=1), ranked
+            batched = dict(rerank, dataset_name='random', random_batch_size=2, ready_check_timeout_sec=0,
+                           header=['X-Test-Route=batched-random'])
+            write(cfg, dict(vllm_bench_serve=batched))
+            subprocess.run([sys.executable, str(REPO/'scripts/run_perf.py'), '--config', str(cfg),
+                            '--output', str(root/'batched-rerank')], env=env, check=True, timeout=180)
+            ranked = json.loads(next((root/'batched-rerank').glob('*/summary.json')).read_text())
+            assert ranked['requests'] == dict(selected=2, dispatched=2, successful=2), ranked
+            pooling = dict(rerank, backend='vllm-pooling', endpoint='/pooling', dataset_name='random',
+                           random_batch_size=2, ready_check_timeout_sec=0)
+            write(cfg, dict(vllm_bench_serve=pooling))
+            subprocess.run([sys.executable, str(REPO/'scripts/run_perf.py'), '--config', str(cfg),
+                            '--output', str(root/'pooling')], env=env, check=True, timeout=180)
+            pooled = json.loads(next((root/'pooling').glob('*/summary.json')).read_text())
+            assert pooled['requests'] == dict(selected=2, dispatched=2, successful=2), pooled
             write(root/'verification.json', dict(counts=measured, server=stats))
         finally:
             server.terminate()

@@ -122,7 +122,7 @@ HalluQA 裁判运行中收到 Ctrl-C 或 SIGTERM 时，父进程先停止并回�
 
 终端会打印新建的运行目录，其路径位于容器内 `/outputs/accuracy-full/`，对应宿主机挂载到 `/outputs` 的本地磁盘目录。保留完整运行目录：
 
-- `summary.json`：整体状态、指标、配置快照和错误信息。
+- `summary.json` 的 `accuracy_results` 按所选数据集列出 `status` 和 `scores`。每条分数包含 `subset`、`metric`、`value`，有计分证据时同时列出 `score_status`、`scored`、`expected` 和 `unit`。原始指标行及评分协议保存在 `metrics`。统一入口根据精度阶段已落盘的 `status` 和 `metrics` 汇总成绩。阶段退出状态记在 `phases.accuracy`；归档出错时根摘要记录 `accuracy_archive_error`，子摘要无法读取时，所有数据集标为 `unavailable`。单条指标损坏时，仅所属数据集标为 `unavailable`，各数据集已校验的分数仍保留。非终态子摘要中，正在执行的数据集优先读取累积快照 `metrics.partial.json`；快照为空时保留空成绩，缺失或无法读取时使用阶段摘要中已有的指标。已结束的数据集只使用阶段摘要。写分和恢复时，`run_dataset`、`dataset` 中的完整数据集名或前缀（如 `ceval`、`ceval/A`），以及 `source` 相对路径规范化后的数据集目录须指向同一数据集；历史子集名如 `full`、`en/format` 按所属数据集解释。归档遇到冲突时丢弃该行，按 `run_dataset`、`dataset`、`source` 的顺序定位首个本次选中的数据集并记录错误。三个字段均无法定位时，只记录运行级归档错误。恢复时逐行核对分值、计分分母、覆盖率和子集计分状态。子进程提前退出时，最后一次落盘的 `running` 按退出情况标为 `failed` 或 `interrupted`，`pending` 标为 `not_run`。
 - 各子集下的 `samples.jsonl`：提示词、参考答案和模型输出。
 - 各子集下的 `metrics.json`：该子集指标。
 - 失败时查看相应数据集目录的 `error.txt`，以及 `summary.json` 的 `errors`。

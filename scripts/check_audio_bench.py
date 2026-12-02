@@ -57,24 +57,33 @@ def main():
             serve.add_cli_args(parser)
             baseline = serve.main(parse_options(parser, opts))
             code = run_perf(['--config', str(config), '--output', str(root/'out')])
+            audio_jsonl = root/'audio.jsonl'
+            audio_jsonl.write_text(''.join(json.dumps(dict(prompt=prompt, audio=str(audio/'sample.wav'))) + '\n'
+                                           for prompt in ('Transcribe.', 'Write the transcript.')))
+            custom = dict(opts, dataset_name='custom_audio', dataset_path=str(audio_jsonl),
+                          num_prompts=0, request_rate=8, burstiness='inf', save_result=True, result_filename='asr.json')
+            del custom['hf_name']
+            config.write_text(json.dumps(dict(vllm_bench_serve=custom)))
+            custom_code = run_perf(['--config', str(config), '--output', str(root/'custom')])
         finally:
             server.shutdown()
             worker.join()
         result = next((root/'out').glob('*/vllm-result.json'), None)
         saved = json.loads(result.read_text()) if result else {}
         fields = ('completed', 'generated_texts', 'output_lens')
-        if len(uploads) != 2 or any(saved.get(k) != baseline[k] for k in fields):
+        if custom_code:
+            raise RuntimeError('Full custom audio run failed')
+        run = next((root/'custom').iterdir())
+        custom_result = json.loads((run/'vllm-result.json').read_text())
+        exported = json.loads((run/'exports'/'asr.json').read_text())
+        if custom_result['burstiness'] != 'inf' or exported['burstiness'] != float('inf'):
+            raise RuntimeError('Fixed-interval arrival setting was lost during archiving or export')
+        if custom_result['completed'] != 2 or len(uploads) != 4:
+            raise RuntimeError(f'Expected both custom audio records to complete (uploads={len(uploads)})')
+        if any(saved.get(k) != baseline[k] for k in fields):
             raise RuntimeError(f'Offline ASR results differ from native vLLM (uploads={len(uploads)})')
-        if baseline['completed'] == 1:
-            if code or saved['generated_texts'] != ['hello']:
-                raise RuntimeError('Offline ASR did not return the mock transcription')
-        else:
-            # v0.11.0 attempts to decode an already decoded SSE message.
-            for result in (baseline, saved):
-                if len(result['errors']) != 1 or "'str' object has no attribute 'decode'" not in result['errors'][0]:
-                    raise RuntimeError(f"Unexpected ASR failure: {result['errors']}")
-            if code != 1:
-                raise RuntimeError('Failed ASR request did not fail suite traffic acceptance')
+        if baseline['completed'] != 1 or code or saved['generated_texts'] != ['hello']:
+            raise RuntimeError('Offline ASR did not return the mock transcription')
 
 
 if __name__ == '__main__':

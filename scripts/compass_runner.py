@@ -3,7 +3,7 @@
 No model/tokenizer is loaded. Full prompts are sent without silent truncation.
 """
 from eval_concurrency import WORK_ERRORS, scoring_records
-from evaluation_contracts import IncompleteSubsets
+from evaluation_contracts import ACCURACY_DATASETS as SUPPORTED, OPENCOMPASS_CONFIGS as CONFIGS, IncompleteSubsets
 from collections import Counter
 import copy
 import importlib.util
@@ -16,14 +16,6 @@ REVISION = 'f9d399363b4e00dbd5ada33096ca270969310274'
 ROOT = Path(os.environ.get('OPENCOMPASS_ROOT', '/opt/benchmarks/OpenCompass'))
 if (ROOT/'REVISION').exists():
     REVISION = (ROOT/'REVISION').read_text().strip()
-CONFIGS = {
-    'ceval': 'ceval/ceval_gen_5f30c7.py',
-    'financeiq': 'FinanceIQ/FinanceIQ_gen_e0e6b5.py',
-    'mathbench': 'MathBench/mathbench_2024_gen_19e486.py',
-    'cmrc2018': 'CLUE_CMRC/CLUE_CMRC_gen_1bd3c8.py',
-    'longbench': 'longbench/longbench_rawprompt.py',
-}
-SUPPORTED = tuple(CONFIGS) + ('logiqa-zh', 'finsafetybench', 'halluqa', 'followbench')
 
 
 JUDGE_PROTOCOLS = {

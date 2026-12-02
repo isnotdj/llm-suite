@@ -20,7 +20,7 @@ from uuid import uuid4
 import yaml
 
 from run_inputs import check_output, create_private_directory, diagnostic, require_local_output, write_console
-from run_journal import atomic_json
+from run_journal import atomic_json, compact_accuracy_results
 
 PROJECT = Path(__file__).resolve().parents[1]
 STAGES = ('all', 'connectivity', 'scan', 'overload', 'soak', 'single')
@@ -103,14 +103,14 @@ def performance(value, model):
             if dataset.dataset_name != 'random':
                 raise ValueError('Set perf.profiles explicitly for a staged non-random dataset')
             common_flags = {canonical_option(arg).partition('=')[0] for arg in common if arg.startswith('--')}
-            if '--random-input-len' in common_flags:
-                raise ValueError('Set profiles explicitly to change --random-input-len in a staged run')
+            if common_flags & {'--random-input-len', '--input-len'}:
+                raise ValueError('Set profiles explicitly to change --random-input-len or --input-len in a staged run')
             profiles = []
             for profile in profile_defaults:
                 bench = []
                 for key, default in profile['vllm_bench_serve'].items():
                     flag = '--' + key.replace('_', '-')
-                    if flag != '--random-output-len' or flag not in common_flags:
+                    if flag != '--random-output-len' or not common_flags & {flag, '--output-len'}:
                         bench.extend([flag, str(default)])
                 profiles.append(dict(name=profile['name'], bench=bench))
             conf['profiles'] = profiles
@@ -286,14 +286,56 @@ def invoke(command, env, *, launch=nullcontext):
         raise
 
 
+def archive_accuracy(child_path, state):
+    phase = state['phases']['accuracy']
+    selected = state['accuracy_results'].keys()
+    errors = []
+    try:
+        child = json.loads(child_path.read_bytes())
+        results = compact_accuracy_results(selected, child, errors=errors, partial_root=child_path.parent)
+    except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
+        results = {name: dict(status='unavailable', scores=[]) for name in selected}
+        errors.append(f'{type(exc).__name__}: {exc}')
+    else:
+        child_status = child.get('overall_status')
+        if child_status not in ('complete', 'failed', 'interrupted'):
+            errors.append('accuracy worker stopped before publishing a terminal summary')
+        elif phase == 'running':
+            # A signal can arrive after the child committed and before wait() returned.
+            phase = state['phases']['accuracy'] = child_status
+
+        outcome = state['overall_status'] if phase == 'running' else phase
+        stopped = 'interrupted' if outcome == 'interrupted' else 'failed'
+        for name, result in results.items():
+            if result['status'] in ('pending', 'running'):
+                errors.append(f"{name}: last checkpoint was {result['status']}")
+                result['status'] = 'not_run' if result['status'] == 'pending' else stopped
+        if phase == 'complete' and (child_status != 'complete' or
+                any(item['status'] != 'complete' for item in results.values())):
+            errors.append('worker exited successfully with incomplete results')
+
+    state['accuracy_results'] = results
+    if errors:
+        state['accuracy_archive_error'] = f'{child_path}: ' + '; '.join(errors)
+        if state['overall_status'] == 'complete':
+            state['overall_status'] = 'failed'
+    else:
+        state.pop('accuracy_archive_error', None)
+
+
 @contextmanager
 def root_summary(path, state, interrupts):
-    def stop(status):
-        state['overall_status'] = status
+    def publish():
+        if 'accuracy_results' in state and state['phases']['accuracy'] != 'not_started':
+            archive_accuracy(path.parent/'accuracy'/'summary.json', state)
         for phase, current in state['phases'].items():
             if current == 'running':
-                state['phases'][phase] = status
+                state['phases'][phase] = state['overall_status']
         atomic_json(path, state)
+
+    def stop(status):
+        state['overall_status'] = status
+        publish()
 
     def terminal_published():
         try:
@@ -311,7 +353,7 @@ def root_summary(path, state, interrupts):
             if not isinstance(exc, KeyboardInterrupt):
                 stop('failed')
             raise
-        atomic_json(path, state)
+        publish()
     except KeyboardInterrupt as interruption:
         # The signal may have arrived on either side of the final atomic replace.
         try:
@@ -367,6 +409,8 @@ def execute(args, *, run_phase=None, interrupts=None):
     else:
         root.mkdir(parents=True, mode=0o700)
     state = dict(run_id=root.name, overall_status='running', phases=dict.fromkeys(payloads, 'not_started'))
+    if 'accuracy' in payloads:
+        state['accuracy_results'] = {name: dict(status='not_started', scores=[]) for name in plan}
     summary_path = root/'summary.json'
     with root_summary(summary_path, state, interrupts):
         write_console(sys.stdout, f'Run directory: {root}\n')
@@ -403,7 +447,7 @@ def execute(args, *, run_phase=None, interrupts=None):
                     state['overall_status'] = status
                     return code if code > 0 else 128-code
         state['overall_status'] = 'complete'
-        return 0
+    return int(state['overall_status'] != 'complete')
 
 
 def main(*, exit_on_interrupt=False):

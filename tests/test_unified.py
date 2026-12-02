@@ -62,6 +62,227 @@ signal.pause()
                 self.assertEqual(report['overall_status'], 'interrupted')
                 self.assertEqual(report['phases'], {'accuracy': 'interrupted'})
 
+    def test_archive_accuracy_journal_at_exit(self):
+        for case in ('legacy', 'missing', 'corrupt', 'interrupted_read', 'failed', 'inconsistent'):
+            with self.subTest(case=case), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                data = root/'data'
+                data.mkdir()
+                mapping = root/'map.json'
+                mapping.write_text(json.dumps(dict(version=1, datasets={'ceval': str(data)})))
+                config = root/'config'
+                config.write_text(json.dumps(dict(model=self.model, execution=dict(
+                    accuracy=dict(datasets=['ceval'], dataset_map=str(mapping))))))
+
+                def worker(cmd, env):
+                    folder = next((root/'out').iterdir())/'accuracy'
+                    folder.mkdir()
+                    status = 'failed' if case in ('failed', 'inconsistent') else 'complete'
+                    if case == 'corrupt':
+                        (folder/'summary.json').write_text('{')
+                    elif case != 'missing':
+                        rows = [['OpenCompass', 'ceval/A', 'accuracy', 75, 'A/metrics.json']]
+                        (folder/'summary.json').write_text(json.dumps(dict(overall_status=status,
+                            status=dict(ceval=status), metrics=rows)))
+                    return 1 if case == 'failed' else 0
+
+                read = Path.read_bytes
+                interrupted = False
+                def read_journal(path):
+                    nonlocal interrupted
+                    if path.parent.name == 'accuracy' and case == 'interrupted_read' and not interrupted:
+                        interrupted = True
+                        raise KeyboardInterrupt
+                    return read(path)
+
+                args = argparse.Namespace(output=root/'out', config=config)
+                with patch.object(Path, 'read_bytes', read_journal):
+                    if case == 'interrupted_read':
+                        with self.assertRaises(KeyboardInterrupt):
+                            suite.execute(args, run_phase=worker)
+                    else:
+                        self.assertEqual(suite.execute(args, run_phase=worker), int(case != 'legacy'))
+                report = json.loads(next(args.output.glob('*/summary.json')).read_text())
+                overall = {'legacy': 'complete', 'interrupted_read': 'interrupted'}.get(case, 'failed')
+                self.assertEqual(report['overall_status'], overall)
+                self.assertEqual(report['phases']['accuracy'], 'failed' if case == 'failed' else 'complete')
+                result = report['accuracy_results']['ceval']
+                if case in ('missing', 'corrupt'):
+                    self.assertEqual(result, dict(status='unavailable', scores=[]))
+                else:
+                    self.assertEqual(result['scores'], [dict(subset='A', metric='accuracy', value=75)])
+                self.assertEqual('accuracy_archive_error' in report, case in ('missing', 'corrupt', 'inconsistent'))
+
+    def test_accuracy_recovers_each_dataset_from_the_last_checkpoint(self):
+        names = ['ceval', 'financeiq', 'mathbench']
+        for case in ('killed', 'interrupted', 'bad_score', 'unowned_row', 'missing_status'):
+            with self.subTest(case=case), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                data = root/'data'
+                data.mkdir()
+                mapping = root/'map.json'
+                mapping.write_text(json.dumps(dict(version=1, datasets=dict.fromkeys(names, str(data)))))
+                config = root/'config'
+                config.write_text(json.dumps(dict(model=self.model, execution=dict(
+                    accuracy=dict(datasets=names, dataset_map=str(mapping))))))
+                output = root/'out'
+                unfinished = case in ('killed', 'interrupted')
+                def worker(cmd, env):
+                    folder = next(output.iterdir())/'accuracy'
+                    folder.mkdir()
+                    states = dict.fromkeys(names, 'complete')
+                    rows = [dict(dataset='financeiq/A', metric='accuracy', value=0)]
+                    if unfinished:
+                        states.update(financeiq='running', mathbench='pending')
+                    elif case == 'bad_score':
+                        rows.append(dict(dataset='financeiq/B', metric='accuracy', value=101))
+                    elif case == 'unowned_row':
+                        rows.append(None)
+                    else:
+                        del states['financeiq']
+                    rows.append(['OpenCompass', 'ceval/A', 'accuracy', 75, 'A/metrics.json'])
+                    (folder/'summary.json').write_text(json.dumps(dict(status=states, metrics=rows,
+                        overall_status='running' if unfinished else 'complete')))
+                    if case == 'killed':
+                        return subprocess.run([sys.executable, '-c',
+                            'import os, signal; os.kill(os.getpid(), signal.SIGKILL)']).returncode
+                    return 143 if case == 'interrupted' else 0
+
+                code = suite.execute(argparse.Namespace(output=output, config=config), run_phase=worker)
+                report = json.loads(next(output.glob('*/summary.json')).read_bytes())
+                self.assertEqual(code, {'killed': 137, 'interrupted': 143}.get(case, 1))
+                self.assertEqual(report['overall_status'], 'interrupted' if case == 'interrupted' else 'failed')
+                self.assertIn('accuracy_archive_error', report)
+                results = report['accuracy_results']
+                self.assertEqual(results['ceval'], dict(status='complete', scores=[
+                    dict(subset='A', metric='accuracy', value=75)]))
+                expected = {'killed':'failed', 'interrupted':'interrupted', 'unowned_row':'complete'}
+                self.assertEqual(results['financeiq'], dict(status=expected.get(case, 'unavailable'), scores=[
+                    dict(subset='A', metric='accuracy', value=0)]))
+                self.assertEqual(results['mathbench']['status'], 'not_run' if unfinished else 'complete')
+
+    def test_active_accuracy_snapshot_is_authoritative_and_scores_use_the_same_contract(self):
+        from evaluation_contracts import metric_row
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            child = root/'summary.json'
+            active = root/'ceval'
+            active.mkdir()
+            partial = active/'metrics.partial.json'
+            other = root/'financeiq'
+            other.mkdir()
+            saved = dict(dataset='ceval/A', metric='accuracy', value=75, source='A/metrics.json',
+                         score_status='partial', scored=1, expected=2, unit='samples', coverage=.5,
+                         subset_coverage=dict(assessed=1, expected=2, score_status='partial'))
+            stale = dict(saved, value=25)
+            healthy = dict(dataset='financeiq/B', metric='accuracy', value=0, source='B/metrics.json')
+            (other/'metrics.partial.json').write_text(json.dumps([dict(healthy, value=99)]))
+            def archive(status, rows):
+                child.write_text(json.dumps(dict(overall_status=status, active_dataset='ceval',
+                    status=dict(ceval=status, financeiq='complete'), metrics=[healthy, *rows])))
+                phase = 'complete' if status == 'complete' else 'failed'
+                state = dict(overall_status=phase, phases=dict(accuracy=phase),
+                             accuracy_results=dict(ceval={}, financeiq={}))
+                suite.archive_accuracy(child, state)
+                self.assertEqual(state['accuracy_results']['financeiq']['scores'][0]['value'], 0)
+                return state
+            for text, expected in ((None, [25]), ('{', [25]), ('[]', []),
+                                   (json.dumps([saved]), [75])):
+                with self.subTest(snapshot=text):
+                    if text is not None:
+                        partial.write_text(text)
+                    result = archive('running', [stale])['accuracy_results']['ceval']
+                    self.assertEqual([row['value'] for row in result['scores']], expected)
+            self.assertEqual(archive('complete', [stale])['accuracy_results']['ceval']['scores'][0]['value'], 25)
+            for bad in (dict(saved, score_status='complete'), dict(saved, coverage=1),
+                        dict(saved, subset_coverage=dict(saved['subset_coverage'], scored=3)),
+                        ['OpenCompass', 'ceval/C', 'accuracy', 75]):
+                with self.subTest(row=bad):
+                    with self.assertRaises(ValueError):
+                        metric_row('ceval', bad)
+                    partial.write_text(json.dumps([saved, bad]))
+                    for status in ('running', 'complete'):
+                        state = archive(status, [saved, bad])
+                        result = state['accuracy_results']['ceval']
+                        self.assertEqual(result['status'], 'unavailable')
+                        self.assertEqual([s['score_status'] for s in result['scores']], ['partial'])
+                        self.assertIn('row 2' if status == 'running' else 'row 3', state['accuracy_archive_error'])
+                        self.assertEqual(state['overall_status'], 'failed')
+
+    def test_conflicting_accuracy_owners_are_isolated_at_every_entry(self):
+        from evaluation_contracts import metric_row
+        from run_journal import RunJournal
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root/'ceval').mkdir()
+            names = ('ceval', 'financeiq')
+            good = dict(dataset='ceval/A', metric='accuracy', value=0, source='ceval/A/metrics.json')
+            foreign = dict(good, dataset='financeiq/B', value=75, source='financeiq/B/metrics.json')
+            positional = ['OpenCompass', 'financeiq/B', 'accuracy', 75, foreign['source']]
+            conflicts = [
+                dict(good, dataset='financeiq'),
+                dict(good, source='./financeiq/A/metrics.json'),
+                dict(good, source='ceval/../financeiq/A/metrics.json'),
+                dict(good, run_dataset=None),
+                ['OpenCompass', 'ceval', 'accuracy', 75, './financeiq/B/metrics.json'],
+            ]
+            journal = RunJournal(root, names, names)
+            journal.merge_metrics('ceval', [good])
+            for row in (*conflicts, foreign, dict(foreign, run_dataset='ceval'), positional,
+                        dict(good, run_dataset='financeiq'), dict(good, source=foreign['source'])):
+                with self.subTest(row=row):
+                    with self.assertRaises(ValueError):
+                        metric_row('ceval', row)
+                    with self.assertRaises(ValueError):
+                        journal.merge_metrics('ceval', [good, row])
+                    self.assertEqual(journal.data['metrics'], [dict(good, run_dataset='ceval')])
+            for owner, label in [('ceval', 'full'), ('followbench', 'en/format')]:
+                self.assertEqual(metric_row(owner, dict(good, dataset=label, source='metrics.json'))['dataset'], label)
+
+            partial = root/'ceval'/'metrics.partial.json'
+            partial.write_text(json.dumps([foreign, good, positional, *conflicts]))
+            self.assertEqual(journal.read_partial_metrics('ceval'), [good])
+            for status in ('running', 'complete'):
+                rows = [foreign, ['OpenCompass', 'full', 'accuracy', 60, './financeiq/full/metrics.json']]
+                if status == 'complete':
+                    rows.extend([*conflicts[1:], dict(foreign, run_dataset='ceval'), dict(good, run_dataset='ceval')])
+                path = root/'summary.json'
+                path.write_text(json.dumps(dict(active_dataset='ceval', overall_status=status,
+                    status=dict(ceval=status, financeiq='complete'), metrics=rows)))
+                phase = 'complete' if status == 'complete' else 'failed'
+                state = dict(overall_status=phase, phases=dict(accuracy=phase), accuracy_results=dict.fromkeys(names))
+                suite.archive_accuracy(path, state)
+                self.assertEqual(state['overall_status'], 'failed')
+                self.assertIn('conflicts with owner ceval', state['accuracy_archive_error'])
+                self.assertNotIn('unknown dataset', state['accuracy_archive_error'])
+                self.assertEqual(state['accuracy_results']['ceval'], dict(status='unavailable',
+                    scores=[dict(subset='A', metric='accuracy', value=0)]))
+                self.assertEqual(state['accuracy_results']['financeiq'], dict(status='complete',
+                    scores=[dict(subset='B', metric='accuracy', value=75), dict(subset='full', metric='accuracy', value=60)]))
+
+    def test_bad_owner_diagnostic_uses_remaining_selected_evidence(self):
+        from run_journal import compact_accuracy_results
+
+        names = ('ceval', 'financeiq')
+        good = dict(dataset='ceval/A', source='ceval/A/result.json', metric='accuracy', value=0)
+        other = dict(good, dataset='financeiq/B', source='financeiq/B/result.json', value=75)
+        for invalid in ('ceva1', 'mathbench', [], '', None):
+            for label, path in [('ceval/A', 'metrics.json'), ('full', './ceval/A/result.json'),
+                                ('ceval', 'ceval/A/result.json')]:
+                with self.subTest(invalid=invalid, label=label, path=path):
+                    bad = dict(good, run_dataset=invalid, dataset=label, source=path, value=99)
+                    journal = dict(status=dict.fromkeys(names, 'complete'), metrics=[good, bad, other])
+                    errors = []
+                    results = compact_accuracy_results(names, journal, errors=errors)
+                    self.assertEqual(results['ceval'], dict(status='unavailable',
+                        scores=[dict(subset='A', metric='accuracy', value=0)]))
+                    self.assertEqual(results['financeiq'], dict(status='complete',
+                        scores=[dict(subset='B', metric='accuracy', value=75)]))
+                    self.assertEqual(errors, ['ceval, metric row 2: metric run_dataset conflicts with owner ceval'])
+                    with self.assertRaises(ValueError):
+                        compact_accuracy_results(names, journal)
+
     def test_stop_during_worker_launch_reaps_the_returned_process(self):
         interrupts = suite.RunInterrupts()
         worker = Mock()
@@ -91,7 +312,14 @@ def publish(source, target):
     if hit and timing == 'after':
         signal.raise_signal(signal.SIGTERM)
     return saved
-with patch.object(Path, 'replace', publish), patch.object(run_unified, 'invoke', return_value=int(result)):
+def worker(cmd, env, **kwargs):
+    folder = Path(cmd[cmd.index('--output')+1])/cmd[cmd.index('--group-id')+1]/'accuracy'
+    folder.mkdir()
+    selected = json.loads(Path(cmd[cmd.index('--input-plan')+1]).read_text())
+    status = 'failed' if int(result) else 'complete'
+    (folder/'summary.json').write_text(json.dumps(dict(overall_status=status, status=dict.fromkeys(selected, status), metrics=[])))
+    return int(result)
+with patch.object(Path, 'replace', publish), patch.object(run_unified, 'invoke', worker):
     sys.exit(run_unified.main())
 """
         for boundary, result in [('running', 0), ('complete', 0), ('failed', 1)]:
@@ -303,7 +531,7 @@ with patch.object(tempfile.TemporaryDirectory, 'cleanup', cleanup), patch.object
             register(parser)
             parser.add_argument('--tokenizer')
 
-        modules = {'vllm.utils': SimpleNamespace(FlexibleArgumentParser=argparse.ArgumentParser),
+        modules = {'vllm.utils.argparse_utils': SimpleNamespace(FlexibleArgumentParser=argparse.ArgumentParser),
                    'vllm.benchmarks': SimpleNamespace(serve=SimpleNamespace(add_cli_args=add_cli_args))}
         with TemporaryDirectory() as tmp, patch.dict(sys.modules, modules), patch.object(
                 suite, 'inspect_performance', side_effect=inspect_workloads):
@@ -343,7 +571,8 @@ with patch.object(tempfile.TemporaryDirectory, 'cleanup', cleanup), patch.object
                        ['--random-output-len=64', '--random-output-len', '128']):
             with self.subTest(tokens=tokens):
                 self.assertEqual(lengths({'bench': tokens}), [(4096, 128), (16384, 128), (65536, 128)])
-        for tokens in (['--random-input-len', '1024'], ['--random-input-len=1024', '--random-output-len=128']):
+        for tokens in (['--random-input-len', '1024'], ['--input_len=8192'],
+                       ['--random-input-len=1024', '--random-output-len=128']):
             with self.subTest(tokens=tokens), self.assertRaisesRegex(ValueError, 'profiles'):
                 lengths(dict(bench=tokens))
         config = dict(bench=['--random-input-len=256', '--random-output-len=128'],
@@ -436,11 +665,13 @@ with patch.object(tempfile.TemporaryDirectory, 'cleanup', cleanup), patch.object
             def invoke(cmd, env):
                 with patch.object(sys, 'argv', cmd):
                     return worker.main()
+            score = dict(dataset='financeiq/A', metric='accuracy', value=0, source='financeiq/A/metrics.json',
+                         scored=2, expected=2, coverage=1, unit='samples', score_status='complete')
             for grouped in (False, True):
                 with self.subTest(grouped=grouped):
                     out = root/str(grouped)
                     with patch('compass_runner.prepare', return_value=[]), patch(
-                            'compass_runner.execute', return_value=[]) as execute:
+                            'compass_runner.execute', return_value=[score]) as execute:
                         if grouped:
                             with patch.object(suite, 'invoke', side_effect=invoke):
                                 code = suite.execute(argparse.Namespace(output=out, config=config))
@@ -451,6 +682,14 @@ with patch.object(tempfile.TemporaryDirectory, 'cleanup', cleanup), patch.object
                             standalone.write_text(json.dumps(dict(options, target=role, judge=role)))
                             code = invoke(['eval-suite','--output',str(out),'--config',str(standalone)], {})
                             summary, = out.glob('*/summary.json')
+                    results = json.loads(summary.read_bytes())['accuracy_results']
+                    self.assertEqual(results['ceval']['scores'], [])
+                    self.assertEqual(results['financeiq'], dict(status='complete', scores=[
+                        dict(subset='A', metric='accuracy', value=0, scored=2, expected=2,
+                             unit='samples', score_status='complete')]))
+                    if grouped:
+                        parent = json.loads((summary.parents[1]/'summary.json').read_bytes())
+                        self.assertEqual(parent['accuracy_results'], results)
                     self.assertEqual(code, 1)
                     self.assertEqual(execute.call_count, 1)
                     self.assertEqual(execute.call_args.args[0], 'financeiq')
@@ -677,6 +916,10 @@ with patch.object(tempfile.TemporaryDirectory, 'cleanup', cleanup), patch.object
                     path = Path(data['dataset_map'])
                     self.assertEqual(path.parent.name, cmd[cmd.index('--group-id')+1])
                     self.assertEqual(read_mapping(path), {'ceval':a})
+                    folder = path.parent/'accuracy'
+                    folder.mkdir()
+                    (folder/'summary.json').write_text(json.dumps(dict(overall_status='complete',
+                        status=dict(ceval='complete'), metrics=[])))
                 return 0
             with patch.object(suite, 'inspect_performance', return_value=dict(inputs=[], public_flags=[])), patch('compass_runner.load_configs'), patch.object(suite,'invoke',side_effect=invoke):
                 self.assertEqual(suite.execute(argparse.Namespace(output=root/'out', config=config)), 0)

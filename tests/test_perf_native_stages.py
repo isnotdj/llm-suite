@@ -13,15 +13,15 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'scripts'))
 from run_perf import main
-from test_perf_bench_serve import MockSession, register
+from test_perf_bench_serve import MockSession, mock_native_utils, register
 
 
 class NativeStages(unittest.TestCase):
     def setUp(self):
-        self.enterContext(patch.dict(sys.modules, {'vllm.utils': SimpleNamespace(FlexibleArgumentParser=argparse.ArgumentParser)}))
+        self.enterContext(mock_native_utils())
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(temporary.name).resolve()
         self.file = self.root/'plan.json'
         tokenizer = self.root/'tokenizer'
         tokenizer.mkdir()
@@ -40,6 +40,9 @@ class NativeStages(unittest.TestCase):
         def parser(p):
             register(p)
             p.add_argument('--metadata', nargs='*')
+            p.add_argument('--plot-timeline', action='store_true')
+            p.add_argument('--timeline-itl-thresholds', default='25,50')
+            p.add_argument('--plot-dataset-stats', action='store_true')
             p.add_argument('--dataset-path')
             p.add_argument('--tokenizer')
             for key in ('num-prompts', 'ready-check-timeout-sec', 'prefix-repetition-num-prefixes'):
@@ -64,6 +67,12 @@ class NativeStages(unittest.TestCase):
             count = args.num_prompts - int(self.short_sample and phase != 'connectivity')
             samples = serve.get_samples(count)
             result = asyncio.run(serve.benchmark(samples))
+            if args.plot_timeline or args.plot_dataset_stats:
+                plot = Path(serve.compute_result_filename(args, args.model, None, None))
+                if args.plot_timeline:
+                    plot.with_suffix('.timeline.html').write_text('timeline')
+                if args.plot_dataset_stats:
+                    plot.with_suffix('.dataset_stats.png').write_bytes(b'stats')
             if not args.save_detailed:
                 result.pop('output_lens')
             print('============= Serving Benchmark Result =============')
@@ -85,7 +94,7 @@ class NativeStages(unittest.TestCase):
         benchmarks = ModuleType('vllm.benchmarks')
         benchmarks.serve = serve
         self.enterContext(patch.dict(sys.modules, {'vllm.benchmarks':benchmarks}))
-        self.enterContext(patch('perf_bench_serve.version', return_value='0.11.0'))
+        self.enterContext(patch('perf_bench_serve.version', return_value='0.34.0'))
 
     def output(self):
         return next((self.root/'out').iterdir())
@@ -93,6 +102,37 @@ class NativeStages(unittest.TestCase):
     def launch(self, *args):
         self.file.write_text(json.dumps(self.cfg))
         return main(['--config',str(self.file),'--output',str(self.root/'out'),*args])
+
+    def test_stage_contract_before_traffic(self):
+        cases = [
+            (dict(num_warmups=1), 'num-warmups'),
+            (dict(probe_request_rate=0.5), 'probe-request-rate'),
+            (dict(input_len=128, random_input_len=64), 'conflicts'),
+            (dict(dataset_name='custom_audio', dataset_path='/data/audio.jsonl'), 'single-run'),
+        ]
+        for options, diagnostic in cases:
+            self.cfg['profiles'] = [dict(name='first'), dict(name='second', vllm_bench_serve=options)]
+            self.assertEqual(self.launch(), 1)
+            self.assertIn(diagnostic, max((self.root/'out').glob('*/summary.json')).read_text())
+        self.assertEqual(self.calls, [])
+        self.cfg['profiles'] = [dict(name='ok', vllm_bench_serve=dict(input_len=48, output_len=8,
+                                num_warmups=0, probe_request_rate=0))]
+        self.assertEqual(self.launch('--validate-only'), 0)
+        setup = json.loads(next((self.root/'out').glob('*/ok/setup.json')).read_text())
+        self.assertEqual((setup['options']['random_input_len'], setup['options']['random_output_len']), (48, 8))
+
+    def test_late_profile_tokenizer_and_timeline_preflight(self):
+        for options, flag in ((dict(dataset_path='/data/unused.json'), 'dataset-path'),
+                              (dict(skip_tokenizer_init=True), 'skip-tokenizer-init'),
+                              (dict(plot_timeline=True, timeline_itl_thresholds='25'), 'timeline-itl-thresholds'),
+                              (dict(plot_timeline=True, timeline_itl_thresholds='25,x'), 'timeline-itl-thresholds')):
+            self.cfg['profiles'] = [dict(name='first'), dict(name='later', vllm_bench_serve=options)]
+            for argv in (['--validate-only'], []):
+                with self.subTest(options=options, argv=argv):
+                    self.assertEqual(self.launch(*argv), 1)
+                    latest = max((self.root/'out').glob('*/summary.json'))
+                    self.assertIn('later: --' + flag, latest.read_text())
+                    self.assertEqual(self.calls, [])
 
     def test_last_profile_invalid_before_first_dispatch(self):
         self.cfg['profiles'].append(dict(name='invalid', vllm_bench_serve={'random_range_ratio': 1}))
@@ -1078,6 +1118,27 @@ class NativeStages(unittest.TestCase):
                 self.assertEqual(points[1]['status'], 'invalid_stage_record')
                 self.assertTrue(all(p['status'] == 'complete' for p in points if p != points[1]))
 
+    def check_plot_rebuild(self, save):
+        self.cfg['vllm_bench_serve'].update(save_result=save, result_filename='raw.json',
+                                           plot_timeline=True, plot_dataset_stats=True)
+        self.assertEqual(self.launch('--stage', 'connectivity'), 0)
+        folder = self.output()/'tiny/connectivity/exports'
+        self.assertEqual((folder/'raw.json').exists(), save)
+        for expected in ('verified', 'corrupt', 'missing'):
+            point = self.rebuild_state()['profiles']['tiny']['runs'][0]
+            self.assertEqual((point['export_integrity'], point['measurement_status']), (expected, 'complete'))
+            if expected == 'verified':
+                (folder/'raw.timeline.html').write_text('changed')
+            elif expected == 'corrupt':
+                (folder/'raw.timeline.html').write_text('timeline')
+                (folder/'raw.dataset_stats.png').unlink()
+
+    def test_plot_only_export_rebuild(self):
+        self.check_plot_rebuild(False)
+
+    def test_plot_and_json_export_rebuild(self):
+        self.check_plot_rebuild(True)
+
     def test_export_integrity_after_archive_move_change_and_loss(self):
         self.cfg['vllm_bench_serve'].update(save_result=True, result_dir='nested', result_filename='raw.json')
         self.assertEqual(self.launch('--stage', 'connectivity'), 0)
@@ -1099,7 +1160,7 @@ class NativeStages(unittest.TestCase):
     def test_late_profile_invalid_burstiness_prevents_all_traffic(self):
         opts = dict(burstiness=0)
         self.cfg['profiles'].append(dict(name='later', vllm_bench_serve=opts))
-        for value in (0, -1, 'nan', 'inf'):
+        for value in (0, -1, 'nan', '-inf'):
             opts['burstiness'] = value
             for flags in (['--validate-only'], []):
                 self.assertEqual(self.launch(*flags), 1)

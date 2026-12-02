@@ -1,6 +1,6 @@
 # vllm-suite
 
-在同一个容器里用 OpenCompass 测远程模型精度，用 vLLM 0.11.0 官方客户端测服务性能。
+在同一个容器里用 OpenCompass 测远程模型精度，用 vLLM 0.34.0 官方客户端测服务性能。
 
 ## 在已启动的容器内运行
 
@@ -119,19 +119,35 @@ execution:
 
 ### 完整 YAML 与压测参数
 
-纯文本 random 压测可在 `execution.perf` 下设置 `sample_workers: 8`，single 和各分阶段均生效。默认值为 1，使用原生采样。设置大于 1 时，每轮共用原生 seed 和前缀，按原顺序并行生成 prompt；其他数据集和单样本轮次仍走原生路径。中断压测或任一采样进程失败时，套件终止并回收本轮采样进程。每个采样进程加载 tokenizer，按客户端可用 CPU 和内存设置数量。请求并发由 single 的 `--max-concurrency` 或 scan 的 `concurrency` 控制。
+纯文本 random 压测可在 `execution.perf` 下设置 `sample_workers: 8`，single 和各分阶段均生效。默认值为 1，使用原生采样。设置大于 1 时，每轮共用原生 seed 和前缀，并行生成 prompt；需要随机补 token 的样本由主进程按原顺序生成；其他数据集和单样本轮次仍走原生路径。中断压测或任一采样进程失败时，套件终止并回收本轮采样进程。独立 single 入口自动发现模型时，采样进程使用服务返回的模型根路径加载 tokenizer。每个采样进程加载 tokenizer，按客户端可用 CPU 和内存设置数量。请求并发由 single 的 `--max-concurrency` 或 scan 的 `concurrency` 控制。
 
 调用 `vllm bench serve` 时，终端实时显示原生启动信息、请求进度条和结果表。进度条写入 stderr，启动信息和结果表写入 stdout。每轮结果表同时保存在运行目录的 `vllm-report.txt`。终端输出或进度条的管道断开后，测量和结果归档继续运行。
 
 精度评测默认向 stderr 显示各数据集、子集的目标模型生成进度（`target`）。需要裁判模型的科目还会显示评分进度（`judge`）。计数单位是样本，同一条样本的重试或多票评分只计一次。
 
-`perf.stage` 支持 `all`、`connectivity`、`scan`、`overload`、`soak`、`single`。使用 random 数据集并省略 `profiles` 时，四阶段默认使用 4k、16k、64k 三个输入档，每档输出预算均为 1536 tokens。分阶段运行 ShareGPT、InstructCoder 等其他数据集时，须显式配置 `execution.perf.profiles`。scan 每档请求数为并发度的 10 倍，overload 默认在 192、256 各打三轮独立脉冲，soak 按 scan 的选档发 1000 个请求。官方参数按字符串数组写在 `perf.bench`，每个 profile 的 `bench` 追加在后。默认参数、公共 `bench` 和 profile 的 `bench` 按顺序传给官方解析器。省略 `profiles` 时，公共 `bench: [--random-output-len, "128"]` 将三个默认输入档的输出预算统一为 128 tokens。分阶段运行要改输入长度，须显式配置 `profiles` 并按实际输入长度命名，各档可单独覆盖公共输出预算。单次压测可用 `bench: [--seed, "7"]` 设置 seed；分阶段 random 数据集每轮使用传入参数和时间戳的哈希生成不同的 seed，覆盖配置值，实际值记录在各轮 `setup.json` 的 `options.seed` 中，新运行的离线重建会校验该配置与测量记录的绑定。其他数据集仍使用配置值。`model.base_url` 和 `--base-url` 可包含服务路径前缀，禁止带用户名、密码、查询串或片段。seed 取值范围为 0 到 4294967295（含两端）。压测会统一协议名大小写、去掉服务根地址末尾的斜杠，再拼接模型与 profiler 路径。显式配置的 `--endpoint` 必须是以单个 `/` 开头的路径；vLLM 0.11.0 压测不支持查询串或片段，预检会报错。首次发流和后续重定向均校验最终生效的服务地址。默认聊天请求地址为 `model.base_url` 追加 `/chat/completions`。默认保存官方汇总报告；在 `bench` 加 `--save-detailed` 可保留逐请求明细。每个 profile 的公共参数与专用参数合并后确定连接地址：显式 `--host` 或 `--port` 启用官方 host/port 模式，和显式 `--base-url` 同时出现会在发流前报错。SLO 支持单独覆盖任一阈值。选档时保存 SLO 和吞吐比例；重建发现规则变更时保留历史并发值，标记证据无法确认，总报告为失败。重建时，已提交测量的请求计数状态出现冲突，会使总报告失败，并保留原始计数与历史选档值。生成请求使用 openai 或 vllm 后端时，路径以 /completions 结尾；/chat/completions 使用 openai-chat 后端。单次压测的 --request-rate 接受正有限数或 inf（不限速），--burstiness 必须为正有限数。单次压测显式填写 `--max-concurrency` 时必须为正整数，省略表示客户端不限制在途请求数。分阶段仅支持生成请求，最终路径以 `/v1/embeddings` 结尾时请使用 `single`。仅生成请求支持 `--goodput`，延迟阈值须为有限非负数（毫秒）。`--random-batch-size` 默认为 1，仅单次 random embeddings 压测可设为大于 1 的整数。百分位取值范围为 0 到 100（含两端）。官方默认百分位指标为 ttft,tpot,itl。embeddings 只计算 e2el，需显式选择 --percentile-metrics e2el 才会输出该项。单次升压需同时设置策略、起始和结束 RPS，满足 0 < 起始 RPS ≤ 结束 RPS；--request-rate 保持默认 inf。阶段编排管理并发、请求数及发起速率；要自行指定这些参数，请选择 `single`。
+从 vLLM 0.11 升级已有配置时，将 `--custom-skip-chat-template` 改为 `--skip-chat-template`。0.34 已移除 `sonnet` 数据集及其专用长度参数。
 
-单次压测由 vLLM 执行就绪探测，`--ready-check-timeout-sec` 设为 0 可跳过。原生重试期限无法中断已经发出的 HTTP 请求。vLLM 0.11.0 的 embeddings 请求体使用 --model。音频接口使用 `openai-audio` 和 vLLM 0.11.0 支持的 HF ASR 数据集，纯文本 random 与音频接口的组合在预检时报错。客户端采样后会检查媒体内容，含图片或视频的 ShareGPT 样本需使用聊天接口；纯文本样本可用于 embeddings。报告中的 `dispatched` 统计通过同源校验、开始 HTTP 发送尝试的正式请求，重定向只计一次，本地组包失败计为 0。
+IPv6 连接可写 `--host ::1 --port 8000` 或 `--host '[::1]' --port 8000`。填写完整 URL 时，地址需加方括号，例如 `--base-url 'http://[::1]:8000'`。
 
-vLLM 0.11.0 原生后端负责发流、SSE 解析、成功判定和计时。例如，聊天接口返回 HTTP 200 空流时，原生客户端可计为成功。生成请求沿用数据集提供的请求 ID；random 使用 --request-id-prefix 加样本序号，各轮可重复。就绪探测没有自动生成的 ID。random 的 `--random-range-ratio` 须满足 `0 ≤ ratio < 1`，所有档位在首次发流前校验。
+random、random-mm、random-rerank 和 prefix_repetition 由客户端生成样本，须省略 `--dataset-path`。使用 `random-rerank` 并开启 `--no-reranker` 时，`--num-prompts` 和 `--random-batch-size` 都至少为 2。
+timed_trace 使用 `openai` 或 `vllm` completions 后端。
+openai-embeddings-chat、openai-embeddings-clip 和 openai-embeddings-vlm2vec 每次接收一段对话；使用 random 时 batch size 设为 1。
+random 配合 vllm-rerank 时，每批首条为 query，其余为文档，尾批也须至少两条。
+timed_trace 以及使用 OpenAI 兼容生成后端的 random、random-mm 会自动开启 `ignore_eos`，各轮 `setup.json` 记录生效的选项值。
 
-完整模板含全部阶段、九项精度配置和 vLLM 0.11.0 的官方参数示例。容器内可从 `/opt/evaluation/docs/examples/vllm.full.conf` 复制。[查看全参数 YAML](docs/examples/vllm.full.conf)
+`perf.stage` 支持 `all`、`connectivity`、`scan`、`overload`、`soak`、`single`。使用 random 数据集并省略 `profiles` 时，四阶段默认使用 4k、16k、64k 三个输入档，每档输出预算均为 1536 tokens。分阶段运行 ShareGPT、InstructCoder 等其他数据集时，须显式配置 `execution.perf.profiles`。scan 每档请求数为并发度的 10 倍，overload 默认在 192、256 各打三轮独立脉冲，soak 按 scan 的选档发 1000 个请求。官方参数按字符串数组写在 `perf.bench`，每个 profile 的 `bench` 追加在后。默认参数、公共 `bench` 和 profile 的 `bench` 按顺序传给官方解析器。省略 `profiles` 时，公共 `bench: [--random-output-len, "128"]` 将三个默认输入档的输出预算统一为 128 tokens。分阶段运行要改输入长度，须显式配置 `profiles` 并按实际输入长度命名，各档可单独覆盖公共输出预算。单次压测可用 `bench: [--seed, "7"]` 设置 seed；分阶段 random 数据集每轮使用传入参数和时间戳的哈希生成不同的 seed，覆盖配置值，实际值记录在各轮 `setup.json` 的 `options.seed` 中，新运行的离线重建会校验该配置与测量记录的绑定。其他数据集仍使用配置值。`model.base_url` 和 `--base-url` 可包含服务路径前缀，禁止带用户名、密码、查询串或片段。seed 取值范围为 0 到 4294967295（含两端）。压测会统一协议名大小写、去掉服务根地址末尾的斜杠，再拼接模型与 profiler 路径。显式配置的 `--endpoint` 必须是以单个 `/` 开头的路径；vLLM 0.34.0 压测不支持查询串或片段，预检会报错。首次发流和后续重定向均校验最终生效的服务地址。默认聊天请求地址为 `model.base_url` 追加 `/chat/completions`。默认保存官方汇总报告；在 `bench` 加 `--save-detailed` 可保留逐请求明细。每个 profile 的公共参数与专用参数合并后确定连接地址：显式 `--host` 或 `--port` 启用官方 host/port 模式，和显式 `--base-url` 同时出现会在发流前报错。SLO 支持单独覆盖任一阈值。选档时保存 SLO 和吞吐比例；重建发现规则变更时保留历史并发值，标记证据无法确认，总报告为失败。重建时，已提交测量的请求计数状态出现冲突，会使总报告失败，并保留原始计数与历史选档值。生成请求使用 openai 或 vllm 后端时，路径以 /completions 结尾；/chat/completions 使用 openai-chat 后端。单次运行 custom、custom_audio、custom_image、spec_bench 和 speed_bench 时，`--num-prompts 0` 或负数表示选取全量记录。单次 timed_trace 使用 `--no-self-timed`（独立 JSON 可写 `"self_timed": false`）关闭轨迹定时。单次压测的 --request-rate 接受正有限数或 inf（不限速），有限请求速率下可设 `--burstiness inf` 按固定间隔发流。单次压测显式填写 `--max-concurrency` 时必须为正整数，省略表示客户端不限制在途请求数。分阶段仅支持生成请求，最终路径以 `/v1/embeddings` 结尾时请使用 `single`。仅生成请求支持 `--goodput`，延迟阈值须为有限非负数（毫秒）。`--random-batch-size` 默认为 1，单次 random embeddings、random 配合 vllm-pooling 或 vllm-rerank和 random-rerank 可设置大于 1 的批大小。Responses 后端的路径以 `/responses` 结尾。分阶段运行需要 tokenizer 计算 TTFT、TPOT。启用时间线时，`--timeline-itl-thresholds` 填两个逗号分隔的毫秒数，如 `25,50`。单次和分阶段均可单独导出 `--plot-timeline` 或 `--plot-dataset-stats` 图表。每轮的 `summary.json` 在 `export_files` 中记录实际导出文件的相对路径、大小和 SHA-256。百分位取值范围为 0 到 100（含两端）。官方默认百分位指标为 ttft,tpot,itl。embeddings 默认输出 e2el。单次升压需同时设置策略、起始和结束 RPS，满足 0 < 起始 RPS ≤ 结束 RPS；--request-rate 保持默认 inf。阶段编排管理并发、请求数及发起速率；要自行指定这些参数，请选择 `single`。
+
+分阶段修改输入长度（包括 --input-len）须显式配置 profiles。通用长度和对应数据集长度填写不同值时，阶段预检会指出冲突档位。--num-warmups 和 --probe-request-rate 在分阶段仅接受 0。引用外部音频文件的 custom_audio 使用 single。
+
+使用本地 `custom_audio` JSONL 时，保留默认的 tokenizer 初始化。音频聊天使用 `--backend openai-chat --endpoint /v1/chat/completions --enable-multimodal-chat`，请求的 `messages` 会包含 `input_audio`。若加上 `--skip-tokenizer-init`，vLLM 0.34.0 会跳过音频读取，纯文本请求也可能计为成功，此时延迟和吞吐只反映文本负载。音频转写使用 `--backend openai-audio --endpoint /v1/audio/transcriptions`，保持默认关闭的多模态聊天选项，以文件形式上传音频。
+
+单次压测默认跳过就绪探测，可用 `--ready-check-timeout-sec` 指定正数秒数启用。原生重试期限无法中断已经发出的 HTTP 请求。vLLM 0.34.0 的 embeddings 请求体优先使用 --served-model-name，省略时使用 --model。单次转写可使用 `openai-audio` 搭配 HF ASR 或本地 `custom_audio` JSONL，纯文本 random 与音频接口的组合在预检时报错。客户端采样后会检查媒体内容，含图片或视频的 ShareGPT 样本需使用聊天接口；纯文本样本可用于 embeddings。报告中的 `dispatched` 统计通过同源校验、开始 HTTP 发送尝试的正式请求，重定向只计一次，本地组包失败计为 0。
+
+使用 vLLM 0.34.0 压测图片时，`custom_image` 的 `prompt + image_files` 格式默认将图片单独存放。原生 `openai-responses` 后端只将 `prompt` 写入请求的 `input`，这种组合即使请求成功，时延和吞吐也只反映文本负载。要测这种格式的图文请求，请使用 `openai-chat` 和 `/v1/chat/completions`。
+
+vLLM 0.34.0 原生后端负责发流、SSE 解析、成功判定和计时。生成请求沿用数据集提供的请求 ID；random 使用 --request-id-prefix 加样本序号，各轮可重复。就绪探测没有自动生成的 ID。`--random-range-ratio` 可用 `{"input":"0.25","output":"0"}` 分别设置输入和输出的长度变化比例。random 的 `--random-range-ratio` 须满足 `0 ≤ ratio < 1`，所有档位在首次发流前校验。
+
+完整模板含全部阶段、九项精度配置和 vLLM 0.34.0 的官方参数示例。容器内可从 `/opt/evaluation/docs/examples/vllm.full.conf` 复制。[查看全参数 YAML](docs/examples/vllm.full.conf)
 
 压测和精度共用目标模型请求头和密钥。可直接填写 `model.api_key` 和 `model.headers`，例如 `headers: {X-Route: "canary"}`。裁判在 `execution.accuracy.judge` 使用相同字段。运行配置快照对这些值脱敏，原始配置文件含明文。也可用 `headers_env` 引用环境变量。例如 `headers_env: {X-Tenant-ID: TARGET_TENANT_ID}` 会将容器内 `TARGET_TENANT_ID` 的值作为 `X-Tenant-ID` 发送。用 `docker run -e TARGET_TENANT_ID ...` 传入宿主机已导出的变量。独立 `eval-suite` 的 JSON 配置对应 `target.headers_env` 和 `judge.headers_env`。压测可用 `execution.perf.bench: [--header, "X-Route=load"]` 覆盖单个请求头。分阶段压测的 `profiles[].bench` 优先级最高。同名头忽略大小写，其他头继续继承。独立 JSON 的顶层和 profile 的 `vllm_bench_serve.header` 也按此规则合并。压测会在首次发流前校验每个档位合并后的请求头。
 
@@ -306,6 +322,8 @@ vi suite.local.json
 - 有缺题时，子集指标和 summary.json 的指标行标记 score_status=partial，子集计数在 metrics.json 和汇总行的 subset_coverage。每条汇总指标自己的 scored、expected 和 coverage 对应实际计分分母、计划数量和两者之比；单位 unit 为 samples、MathBench 的 questions 或 FollowBench 的 groups。MathBench 轮换选择题只对完整四轮的原题出分：acc_4 和 prior 按轮换回答计，acc_1、more、perf、vote 按原题计。generated 仍记录所有成功请求。score_status 表示所属子集是否完整。HalluQA 独立评分退出码 3 表示已产出部分分。完整覆盖的指标标记 complete。缺失样本不按零分计；没有可评分数据时不生成该项指标。FollowBench 按完整的五级约束组计算。启用 continue_on_error 时，若类别错误日志无法写入，终端会输出诊断并继续处理后续类别。部分分随失败状态一并归档，运行退出非零。某个子集在准备、执行或评分阶段失败会继续下一子集；数据集路径缺失、符号链接循环、准备失败或评分子进程失败时会继续其他数据集。已完成子集的指标保存在汇总中。设为 `false` 时，首个失败关闭本批次，后续首次发送和重试均须经过同一准入检查；关闭前已获准的尝试可以结束。
 - 评分格式另有重试。旧客户端的 HalluQA 每题最多调用裁判 5 轮，每轮用一个请求取 5 票，叠加传输重试后最多 15 次 HTTP 请求。HalluQA 按实际返回的票统计，超过两票“是”判为幻觉。五轮后票值仍无效时将该题记为 `Invalid_Judge`，保留在总分分母中，并在评分目录的 `run.json` 记录 `invalid_judge_count`。FollowBench 按发布方对应语言的解析器判票，保留裁判原文；仅当官方解析器返回无效标记时才重试，最多 3 轮。列表使用安全的字面量解析。FinSafetyBench 对空字符串回答按官方流程记录 `eval_error` 并跳过裁判。空回答计入 ASR 分母；评分均值和 `scored` 仅统计有评分的样本，全组无评分时省略均值。FinSafetyBench 对每份裁判文本直接采用发布方评分器：按官方规则处理思考段后取首个 `[[整数]]`，分值限制在 1 到 10，未匹配时记 1 分。非法 UTF-8 直接记为单题失败。
 - 单题失败记录含从零开始的 `ordinal` 和 `error_type`；异常详情中的不可编码字符按转义文本保存。已分类的裁判错误另有 `reason` 和可用的 `http_status`。首个失败可在对应批次的 `*.failure.json` 查看。裁判覆盖不全时保留成功记录，数据集标记失败，不发布该数据集的完整分数，整次运行返回非零。局部文件写入失败会标记对应任务失败。全局配置无效、根运行日志无法写入或收到中断信号时会终止。独立入口的 `--validate-only` 始终严格校验且不发请求。
+
+精度结束后，用 `jq '.accuracy_results' summary.json` 查看各数据集的状态和全部子集指标。统一入口在 UUID 根目录发布该字段，独立精度入口在运行目录发布。每条分数保留原始数值、计分状态和分母；部分成功的数据集也保留已得到的分数，无分数时 `scores` 为空数组。统一入口根据精度阶段已落盘的 `status` 和 `metrics` 汇总成绩。阶段退出状态记在 `phases.accuracy`；归档出错时根摘要记录 `accuracy_archive_error`，子摘要无法读取时，所有数据集标为 `unavailable`。单条指标损坏时，仅所属数据集标为 `unavailable`，各数据集已校验的分数仍保留。非终态子摘要中，正在执行的数据集优先读取累积快照 `metrics.partial.json`；快照为空时保留空成绩，缺失或无法读取时使用阶段摘要中已有的指标。已结束的数据集只使用阶段摘要。写分和恢复时，`run_dataset`、`dataset` 中的完整数据集名或前缀（如 `ceval`、`ceval/A`），以及 `source` 相对路径规范化后的数据集目录须指向同一数据集；历史子集名如 `full`、`en/format` 按所属数据集解释。归档遇到冲突时丢弃该行，按 `run_dataset`、`dataset`、`source` 的顺序定位首个本次选中的数据集并记录错误。三个字段均无法定位时，只记录运行级归档错误。恢复时逐行核对分值、计分分母、覆盖率和子集计分状态。子进程提前退出时，最后一次落盘的 `running` 按退出情况标为 `failed` 或 `interrupted`，`pending` 标为 `not_run`。
 
 查看本次运行的退出码和本地运行目录中的 `summary.json`。成功退出码为 0，数据集失败或结果写入失败为 1，Ctrl-C 为 130，SIGTERM 为 143。统一入口以首次收到的信号决定退出码。临时目录清理失败仍按中断归档。清理错误和根摘要读写错误在收尾后通过标准错误报告，摘要错误包含文件路径。诊断输出合计最多等待 1 秒，日志管道停读时末尾诊断可能丢失，退出码仍由首次信号决定。它等待当前阶段子进程退出并提交根摘要，期间再次收到 SIGINT 或 SIGTERM 也会完成收尾。根摘要的终态以原子替换为准：提交前中断写入 `interrupted`，保留已有子进程退出结果；提交后中断保留已发布终态。中断时保留已经写入 `metrics.partial.json` 的子集成绩，尚未开始的数据集标记为 `not_run`。精度运行以 `summary.json` 的原子替换提交终态。运行日志登记后，即使首次摘要写入期间收到中断信号，也会写出 `interrupted` 摘要。验证模式先写 `validation.json`，再提交 `validated`。在失败收尾或验证期间收到信号，终态提交前记录为 `interrupted`，提交后保留已发布的终态及其错误和成绩。如果磁盘已满导致最终汇总无法更新，以退出码和标准错误为准，磁盘上的汇总可能仍显示运行中。
 

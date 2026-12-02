@@ -1,5 +1,15 @@
 """Pure validation rules shared by preparation, scoring and recovery."""
 import json
+import posixpath
+
+OPENCOMPASS_CONFIGS = {
+    'ceval': 'ceval/ceval_gen_5f30c7.py',
+    'financeiq': 'FinanceIQ/FinanceIQ_gen_e0e6b5.py',
+    'mathbench': 'MathBench/mathbench_2024_gen_19e486.py',
+    'cmrc2018': 'CLUE_CMRC/CLUE_CMRC_gen_1bd3c8.py',
+    'longbench': 'longbench/longbench_rawprompt.py',
+}
+ACCURACY_DATASETS = tuple(OPENCOMPASS_CONFIGS) + ('logiqa-zh', 'finsafetybench', 'halluqa', 'followbench')
 
 CATEGORIES = ('content', 'situation', 'style', 'format', 'mixed', 'example')
 
@@ -123,23 +133,51 @@ class IncompleteSubsets(ValueError):
         self.failures = failures
 
 
-def metric_row(name, row):
+def metric_fields(row):
+    """Read current and historical columns, including partial rows for error attribution."""
+    if isinstance(row, list):
+        return dict(zip(METRIC_FIELDS, row))
+    if isinstance(row, dict):
+        return row
+    raise ValueError('expected a metric object or a 5- or 6-column row')
+
+
+def metric_owner_claims(fields):
+    """Yield owner evidence in archive attribution order, without changing reported labels."""
+    if 'run_dataset' in fields:
+        yield 'run_dataset', fields['run_dataset']
+    dataset = fields.get('dataset')
+    if isinstance(dataset, str):
+        prefix = dataset.partition('/')[0]
+        if prefix in ACCURACY_DATASETS:
+            yield 'dataset', prefix
+    source = fields.get('source')
+    if isinstance(source, str) and not posixpath.isabs(source):
+        prefix = posixpath.normpath(source).partition('/')[0]
+        if prefix in ACCURACY_DATASETS:
+            yield 'source', prefix
+
+
+def metric_row(name, row, *, archived_summary=False):
     """Validate one publishable score and normalize historical positional rows."""
-    if isinstance(row, list) and len(row) in (5, 6):
-        row = dict(zip(METRIC_FIELDS, row))
-    if not isinstance(row, dict):
+    if isinstance(row, list) and len(row) not in (5, 6):
         raise ValueError('expected a metric object or a 5- or 6-column row')
+    row = metric_fields(row)
     for key in ('dataset', 'metric', 'source', 'framework', 'scoring_protocol'):
-        if key in ('framework', 'scoring_protocol') and key not in row:
+        if key not in row and (key in ('framework', 'scoring_protocol') or (archived_summary and key == 'source')):
             continue
         if not isinstance(row.get(key), str) or not row[key].strip():
             raise ValueError(f'missing or invalid {key}')
+    for field, owner in metric_owner_claims(row):
+        if owner != name:
+            raise ValueError(f'metric {field} conflicts with owner {name}')
     if type(row.get('value')) not in (int, float):
         raise ValueError('expected a numeric score')
     checked_score(name, row['metric'], row['value'])
     if {'scored', 'expected', 'coverage', 'unit'} & row.keys():
         counts = metric_coverage(row.get('scored'), row.get('expected'), row.get('unit', 'samples'))
-        check_ratio(row.get('coverage'), counts['coverage'])
+        if not archived_summary or 'coverage' in row:
+            check_ratio(row.get('coverage'), counts['coverage'])
     if 'score_status' in row and row['score_status'] not in ('complete', 'partial'):
         raise ValueError('invalid score_status')
     if 'subset_coverage' in row:

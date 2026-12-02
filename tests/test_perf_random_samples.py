@@ -36,7 +36,7 @@ def run_stalled_sampling(directory, mode):
     signal.signal(signal.SIGTERM, interrupt)
     try:
         collect_prompts(get_context('forkserver'), stalled_prompts,
-                        [(directory, n, mode) for n in range(2)], [None, None], [1, 1], '', dict)
+                        [(directory, n, mode) for n in range(2)], [None, None])
     except (KeyboardInterrupt, ValueError, RuntimeError) as exc:
         (Path(directory) / 'outcome').write_text(f'{type(exc).__name__}: {exc}')
 
@@ -75,7 +75,7 @@ class ParallelRandomSamples(unittest.TestCase):
         from tokenizers import Tokenizer, models
         from transformers import PreTrainedTokenizerFast
         from vllm.benchmarks.datasets import get_samples
-        from vllm.transformers_utils.tokenizer import get_tokenizer
+        from vllm.tokenizers import get_tokenizer
         from perf_random_samples import parallel_samples
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -85,7 +85,7 @@ class ParallelRandomSamples(unittest.TestCase):
                 backend = Tokenizer(models.WordLevel(vocab, unk_token='[UNK]'))
                 PreTrainedTokenizerFast(tokenizer_object=backend, unk_token='[UNK]').save_pretrained(tmp)
             tokenizer = get_tokenizer(path)
-            args = argparse.Namespace(dataset_name='random', dataset_path=None, tokenizer=path,
+            args = argparse.Namespace(dataset_name='random', dataset_path=None, disable_shuffle=False, tokenizer=path,
                                       tokenizer_mode='auto', trust_remote_code=False, seed=317,
                                       num_prompts=9, random_prefix_len=32, random_input_len=64,
                                       random_output_len=16, random_range_ratio=0.3, no_oversample=False,
@@ -93,7 +93,7 @@ class ParallelRandomSamples(unittest.TestCase):
             for batch in (1, 4):
                 args.random_batch_size = batch
                 with self.subTest(batch=batch):
-                    self.assertEqual(get_samples(args, tokenizer), parallel_samples(args, tokenizer, 8))
+                    self.assertEqual(get_samples(args, tokenizer), parallel_samples(args, tokenizer, 8, path))
 
 
 if __name__ == '__main__':

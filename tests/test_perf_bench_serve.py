@@ -2,6 +2,7 @@ import argparse
 import asyncio
 import errno
 from contextlib import redirect_stderr, redirect_stdout
+from importlib.util import find_spec
 from io import StringIO
 import json
 from pathlib import Path
@@ -17,6 +18,46 @@ from perf_bench_serve import parse_options
 from run_perf import main
 
 
+@unittest.skipUnless(find_spec('vllm'), 'requires native vLLM')
+class PublishedBenchmarkExamples(unittest.TestCase):
+    def test_native_host_port_addresses(self):
+        from perf_bench_serve import prepare_benchmark_address
+
+        for host, authority in [('::1', '[::1]'), ('[::1]', '[::1]'),
+                                ('127.0.0.1', '127.0.0.1'), ('model', 'model')]:
+            with self.subTest(host=host):
+                args = argparse.Namespace(host=host, port=8000, endpoint='/v1/completions', base_url=None)
+                origin = prepare_benchmark_address(args)
+                self.assertEqual(args.base_url, f'http://{authority}:8000')
+                self.assertEqual(str(origin), args.base_url)
+
+    def test_chat_coding_profiles_parse_with_native_cli(self):
+        import re
+        import yaml
+        from perf_bench_serve import prepare_argv_config
+
+        repo = Path(__file__).resolve().parents[1]
+        for name in ('docs/performance-testing.md', 'docs/examples/vllm.full.conf', 'workspace/example/.vllm.conf'):
+            with self.subTest(source=name):
+                # Read the copyable YAML, including the commented examples in both configs.
+                source = '\n'.join(line.removeprefix('# ') for line in (repo/name).read_text().splitlines())
+                examples = [yaml.safe_load(block) for block in re.findall(r'bench:\s*(\[[^\]]*\])', source)
+                            if 'instructcoder-chat/prompts.jsonl' in block]
+                self.assertEqual(len(examples), 1)
+                config = prepare_argv_config(dict(bench=['--model', 'fixture'],
+                                                  profiles=[dict(name='coding', bench=examples[0])]))
+                args = config['profiles'][0]['vllm_bench_serve']['_namespace']
+                self.assertEqual((args.dataset_name, args.backend), ('custom', 'openai-chat'))
+                self.assertTrue(args.skip_chat_template)
+
+
+def mock_native_utils():
+    return patch.dict(sys.modules, {
+        'vllm.utils.argparse_utils': SimpleNamespace(FlexibleArgumentParser=argparse.ArgumentParser),
+        'vllm.utils.network_utils': SimpleNamespace(join_host_port=lambda host, port: f'{host}:{port}'),
+    })
+
+
 class MockSession:
     async def post(self, *, url, headers, middlewares):
         async def send(request):
@@ -28,14 +69,21 @@ def register(parser):
     parser.add_argument('--backend', default='openai')
     parser.add_argument('--max-concurrency', type=int)
     parser.add_argument('--dataset-name')
+    parser.add_argument('--ignore-eos', action='store_true')
+    parser.add_argument('--skip-tokenizer-init', action='store_true')
     parser.add_argument('--random-range-ratio', type=float, default=0)
     parser.add_argument('--random-input-len', type=int, default=1024)
     parser.add_argument('--random-output-len', type=int, default=128)
     parser.add_argument('--random-prefix-len', type=int, default=0)
+    parser.add_argument('--input-len', type=int)
+    parser.add_argument('--output-len', type=int)
+    parser.add_argument('--num-warmups', type=int, default=0)
+    parser.add_argument('--probe-request-rate', type=float, default=0)
     parser.set_defaults(random_mm_limit_mm_per_prompt={'image': 1},
                         random_mm_bucket_config={(32, 32, 1): 1.0},
                         random_mm_base_items_per_request=1, random_mm_num_mm_items_range_ratio=0.0)
     parser.add_argument('--request-id-prefix', default='benchmark-serving')
+    parser.add_argument('--no-reranker', action='store_true')
     parser.add_argument('--random-batch-size', type=int, default=1)
     parser.add_argument('--base-url')
     parser.add_argument('--host', default='127.0.0.1')
@@ -62,7 +110,7 @@ def register(parser):
 
 class NativeBenchmarkTests(unittest.TestCase):
     def setUp(self):
-        self.enterContext(patch.dict(sys.modules, {'vllm.utils': SimpleNamespace(FlexibleArgumentParser=argparse.ArgumentParser)}))
+        self.enterContext(mock_native_utils())
     def test_archive_error_survives_diagnostic_pipe_failure(self):
         from contextlib import redirect_stderr
         from run_perf import _run
@@ -78,6 +126,23 @@ class NativeBenchmarkTests(unittest.TestCase):
             summary = json.loads((root/'summary.json').read_text())
             self.assertEqual(summary['overall_status'], 'failed')
             self.assertEqual(summary['errors'][0]['detail'], 'archive write failed')
+
+    def test_missing_single_plot_keeps_measurement_and_fails_export(self):
+        from perf_bench_serve import archive_measurement
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            counts = dict(selected=1, dispatched=1, successful=1)
+            artifacts = dict(report='complete')
+            summary = dict(artifacts=artifacts, requests=counts)
+            result = dict(completed=1)
+            with self.assertRaises(FileNotFoundError):
+                archive_measurement(None, SimpleNamespace(result_dir=directory), root, result, counts,
+                                    artifacts, summary, {}, False, 'raw.json', True, None,
+                                    [root/'raw.timeline.html'])
+            self.assertEqual(summary['measurement_status'], 'complete')
+            self.assertEqual(artifacts['export'], 'failed')
+            self.assertNotIn('export_path', summary)
+            self.assertEqual(json.loads((root/'vllm-result.json').read_text()), result)
 
     def test_stdout_disconnect_preserves_report(self):
         from perf_bench_serve import NativeReport
@@ -155,7 +220,7 @@ class NativeBenchmarkTests(unittest.TestCase):
             dict(bench=['--model', 'mock', '--header=X-Route=blue', 'X-Key=' + secret]),
             dict(vllm_bench_serve=dict(model='mock', max_concurrency=secret)),
         ]
-        with patch.dict(sys.modules, {'vllm.benchmarks': benchmarks}), patch('perf_bench_serve.version', return_value='0.11.0'):
+        with patch.dict(sys.modules, {'vllm.benchmarks': benchmarks}), patch('perf_bench_serve.version', return_value='0.34.0'):
             for config in cases:
                 with self.subTest(config=list(config)), tempfile.TemporaryDirectory() as tmp:
                     root = Path(tmp)
@@ -210,7 +275,7 @@ class NativeBenchmarkTests(unittest.TestCase):
         benchmarks = ModuleType('vllm.benchmarks')
         benchmarks.serve = SimpleNamespace(add_cli_args=register_single)
         with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, {'vllm.benchmarks': benchmarks}), \
-                patch('perf_bench_serve.version', return_value='0.11.0'):
+                patch('perf_bench_serve.version', return_value='0.34.0'):
             previous = Path(tmp).resolve()/'previous'/'perf'
             current = previous.parents[1]/'current'/'perf'
             previous.mkdir(parents=True)
@@ -253,7 +318,7 @@ class NativeBenchmarkTests(unittest.TestCase):
         benchmarks.serve = SimpleNamespace(add_cli_args=register)
         root_url = 'https://[::1]:8443/gateway'
         with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, {'vllm.benchmarks': benchmarks}), \
-                patch('perf_bench_serve.version', return_value='0.11.0'):
+                patch('perf_bench_serve.version', return_value='0.34.0'):
             for base, seed, error in (
                     (root_url, 0, None), (root_url, 2**32 - 1, None),
                     (root_url, -1, '--seed'), (root_url, 2**32, '--seed'),
@@ -275,7 +340,7 @@ class NativeBenchmarkTests(unittest.TestCase):
         benchmarks = ModuleType('vllm.benchmarks')
         benchmarks.serve = SimpleNamespace(add_cli_args=register)
         with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, {'vllm.benchmarks': benchmarks}), \
-                patch('perf_bench_serve.version', return_value='0.11.0'):
+                patch('perf_bench_serve.version', return_value='0.34.0'):
             for backend, endpoint, cap, error in (
                     ('openai-chat', '/chat/completions', 0, 'positive integer'),
                     ('openai-chat', '/chat/completions', -1, 'positive integer'),
@@ -288,7 +353,7 @@ class NativeBenchmarkTests(unittest.TestCase):
                     ('openai-chat', '/mychat/completions', 2, 'must end with'),
                     ('openai', '/embeddings', None, None),
                     ('openai-embeddings', '/embeddings', 1, None),
-                    ('openai-audio', '/audio/transcriptions', 2, 'HF ASR dataset')):
+                    ('openai-audio', '/audio/transcriptions', 2, 'ASR dataset')):
                 options = dict(model='mock', backend=backend, base_url='http://localhost/gateway/v1', endpoint=endpoint)
                 if cap is not None:
                     options['max_concurrency'] = cap
@@ -302,19 +367,45 @@ class NativeBenchmarkTests(unittest.TestCase):
                         else:
                             self.assertEqual(run_native(raw, Path(tmp), 'all', True, {}), 'validated')
 
+    def test_profile_alias_checks_only_active_dataset_fields(self):
+        from perf_bench_serve import BenchmarkArgumentError, effective_options
+        args = SimpleNamespace(dataset_name='sharegpt', input_len=32, output_len=128,
+                               random_input_len=64, random_output_len=1536, sharegpt_output_len=256)
+        explicit = {'random_input_len', 'random_output_len'}
+        with self.assertRaisesRegex(BenchmarkArgumentError, 'sharegpt-output-len'):
+            effective_options(args, explicit | {'sharegpt_output_len'}, 'chat')
+        effective_options(args, explicit, 'chat')
+        self.assertEqual(args.sharegpt_output_len, 128)
+
+    def test_full_dataset_count(self):
+        from perf_bench_serve import validate_request_mode
+        parser = argparse.ArgumentParser()
+        register(parser)
+        for dataset in ('custom', 'custom_audio', 'custom_image', 'spec_bench', 'speed_bench', 'random'):
+            args = parser.parse_args(['--model', 'mock', '--dataset-name', dataset, '--base-url', 'http://localhost'])
+            if dataset == 'custom_audio':
+                args.backend, args.endpoint = 'openai-audio', '/v1/audio/transcriptions'
+            for count in (0, -3):
+                args.num_prompts = count
+                for staged in (False, True):
+                    with self.subTest(dataset=dataset, count=count, staged=staged):
+                        if staged or dataset == 'random':
+                            with self.assertRaisesRegex(ValueError, 'num-prompts'):
+                                validate_request_mode(args, staged=staged)
+                        else:
+                            self.assertEqual(validate_request_mode(args, staged=staged), args.backend)
+
     def test_single_traffic_preflight(self):
         from perf_bench_serve import prepare_argv_config, run_native
         benchmarks = ModuleType('vllm.benchmarks')
         benchmarks.serve = SimpleNamespace(add_cli_args=register)
         with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, {'vllm.benchmarks': benchmarks}), \
-                patch('perf_bench_serve.version', return_value='0.11.0'):
-            for flag, valid in (('request-rate', ['0.5', 'inf']), ('burstiness', ['0.5'])):
+                patch('perf_bench_serve.version', return_value='0.34.0'):
+            for flag, valid in (('request-rate', ['0.5', 'inf']), ('burstiness', ['0.5', 'inf'])):
                 invalid = ['nan', '0', '-1', '-inf']
-                if flag == 'burstiness':
-                    invalid.append('inf')
                 for value in valid + invalid:
-                    opts = {'model': 'mock', flag: value}
-                    argv = ['--model', 'mock', f'--{flag}={value}']
+                    opts = {'model': 'mock', 'request-rate': '4', flag: value}
+                    argv = [f'--{key}={item}' for key, item in opts.items()]
                     for raw in ({'vllm_bench_serve': opts}, prepare_argv_config({'bench': argv})):
                         with self.subTest(flag=flag, value=value, argv='_namespace' in raw['vllm_bench_serve']):
                             if value in invalid:
@@ -322,6 +413,138 @@ class NativeBenchmarkTests(unittest.TestCase):
                                     run_native(raw, Path(tmp), 'all', True, {})
                             else:
                                 self.assertEqual(run_native(raw, Path(tmp), 'all', True, {}), 'validated')
+
+    def test_boolean_optional_preserves_explicit_false(self):
+        parser = argparse.ArgumentParser()
+        parser.add_argument('--self-timed', action=argparse.BooleanOptionalAction)
+        for options, expected in (({}, None), ({'self_timed': False}, False), ({'self_timed': True}, True),
+                                  ({'no_self_timed': True}, False), ({'no_self_timed': False}, True)):
+            self.assertIs(parse_options(parser, options).self_timed, expected)
+        with self.assertRaisesRegex(ValueError, 'only one'):
+            parse_options(parser, {'self_timed': True, 'no_self_timed': True})
+
+    def test_pooling_uses_effective_backend_for_validation(self):
+        from perf_bench_serve import validate_request_mode
+        parser = argparse.ArgumentParser()
+        register(parser)
+        for backend, path, size, expected in (
+                ('openai', '/v1/embeddings', 2, 'openai-embeddings'),
+                ('openai-chat', '/v1/embeddings', 1, 'openai-embeddings'),
+                ('openai-responses', '/v1/responses', 1, 'openai-responses'),
+                ('openai-responses', '/v1/embeddings', 1, None),
+                ('openai-embeddings', '/gateway/embeddings', 2, 'openai-embeddings'),
+                ('vllm-pooling', '/pooling', 2, 'vllm-pooling'),
+                ('vllm-pooling', '/v1/embeddings', 1, None),
+                ('vllm-rerank', '/v1/embeddings', 1, None)):
+            with self.subTest(backend=backend, path=path):
+                args = parser.parse_args(['--model', 'mock', '--dataset-name', 'random', '--base-url',
+                                          'http://localhost', '--backend', backend, '--endpoint', path,
+                                          '--random-batch-size', str(size)])
+                if expected:
+                    self.assertEqual(validate_request_mode(args, staged=False), expected)
+                else:
+                    with self.assertRaisesRegex(ValueError, 'URL must end'):
+                        validate_request_mode(args, staged=False)
+
+    def test_discovered_root_reaches_parallel_sampler_without_export(self):
+        from perf_bench_serve import observe_requests
+        from unittest.mock import AsyncMock, Mock
+        discover = AsyncMock(return_value=('served-name', '/fixture/model-root'))
+        serve = SimpleNamespace(get_samples=Mock(), ASYNC_REQUEST_FUNCS={}, get_first_model_from_server=discover)
+        args = SimpleNamespace(model=None, tokenizer=None, dataset_name='random', num_prompts=2)
+        tokenizer = object()
+        with tempfile.TemporaryDirectory() as tmp, patch('perf_random_samples.parallel_samples',
+                                                         return_value=[object(), object()]) as parallel:
+            with observe_requests(serve, {}, Path(tmp), {}, origin=URL('http://localhost'), sample_workers=8):
+                self.assertEqual(asyncio.run(serve.get_first_model_from_server()), discover.return_value)
+                serve.get_samples(args, tokenizer)
+                parallel.assert_called_once_with(args, tokenizer, 8, '/fixture/model-root')
+                args.tokenizer = '/fixture/explicit'
+                serve.get_samples(args, tokenizer)
+                parallel.assert_called_with(args, tokenizer, 8, '/fixture/explicit')
+            self.assertIs(serve.get_first_model_from_server, discover)
+            discover.assert_awaited_once()
+
+    def test_chat_embeddings_reject_list_prompts(self):
+        from perf_bench_serve import validate_request_mode
+        parser = argparse.ArgumentParser()
+        register(parser)
+        for backend in ('openai-embeddings-chat', 'openai-embeddings-clip', 'openai-embeddings-vlm2vec'):
+            args = parser.parse_args(['--model', 'fixture', '--dataset-name', 'random', '--base-url',
+                                      'http://localhost', '--endpoint', '/v1/embeddings', '--backend', backend])
+            self.assertEqual(validate_request_mode(args, staged=False), backend)
+            for dataset, size in [('random', 2), ('random-rerank', 1)]:
+                args.dataset_name, args.random_batch_size = dataset, size
+                with self.subTest(backend=backend, dataset=dataset), self.assertRaisesRegex(ValueError, 'conversation'):
+                    validate_request_mode(args, staged=False)
+
+    def test_random_rerank_batch_shape(self):
+        from perf_bench_serve import validate_request_mode
+        parser = argparse.ArgumentParser()
+        register(parser)
+        args = parser.parse_args(['--model', 'mock', '--base-url', 'http://localhost', '--dataset-name',
+                                  'random', '--backend', 'vllm-rerank', '--endpoint', '/v1/rerank'])
+        for count, size, valid in [(4, 2, True), (5, 3, True), (2, 4, True), (3, 2, False),
+                                   (1, 4, False), (2, 1, False)]:
+            args.num_prompts, args.random_batch_size = count, size
+            with self.subTest(count=count, size=size):
+                if valid:
+                    self.assertEqual(validate_request_mode(args, staged=False), 'vllm-rerank')
+                else:
+                    with self.assertRaisesRegex(ValueError, 'at least one document'):
+                        validate_request_mode(args, staged=False)
+
+    def test_random_rerank_without_reranker(self):
+        from perf_bench_serve import validate_request_mode
+        parser = argparse.ArgumentParser()
+        register(parser)
+        args = parser.parse_args(['--model', 'mock', '--base-url', 'http://localhost', '--dataset-name',
+                                  'random-rerank', '--backend', 'vllm-rerank', '--endpoint', '/v1/rerank'])
+        args.num_prompts = 1
+        self.assertEqual(validate_request_mode(args, staged=False), 'vllm-rerank')
+        args.no_reranker = True
+        for count, size in ((4, 1), (1, 4), (1, 1), (0, 2), (2, 0)):
+            args.num_prompts, args.random_batch_size = count, size
+            with self.subTest(count=count, size=size), self.assertRaisesRegex(
+                    ValueError, f'got --num-prompts={count}, --random-batch-size={size}'):
+                validate_request_mode(args, staged=False)
+        args.num_prompts = args.random_batch_size = 2
+        self.assertEqual(validate_request_mode(args, staged=False), 'vllm-rerank')
+
+    def test_trace_backend_and_archived_eos(self):
+        from perf_bench_serve import prepare_argv_config, run_native
+        serve = SimpleNamespace(add_cli_args=register)
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, {
+                'vllm.benchmarks': SimpleNamespace(serve=serve)}), patch('perf_bench_serve.version', return_value='0.34.0'):
+            root = Path(tmp)
+            for dataset, backend, endpoint, eos in (
+                    ('random', 'openai-chat', '/v1/chat/completions', True),
+                    ('random', 'openai', '/v1/embeddings', False),
+                    ('timed_trace', 'openai', '/v1/completions', True),
+                    ('timed_trace', 'openai-chat', '/v1/chat/completions', None)):
+                opts = dict(model='m', dataset_name=dataset, backend=backend, endpoint=endpoint)
+                argv = [f'--{key.replace("_", "-")}={value}' for key, value in opts.items()]
+                for raw in ({'vllm_bench_serve': opts}, prepare_argv_config({'bench': argv})):
+                    with self.subTest(dataset=dataset, backend=backend, argv='_namespace' in raw['vllm_bench_serve']):
+                        if eos is None:
+                            with self.assertRaisesRegex(ValueError, 'timed_trace requires'):
+                                run_native(raw, root, 'all', True, {})
+                        else:
+                            self.assertEqual(run_native(raw, root, 'all', True, {}), 'validated')
+                            saved = json.loads((root/'setup.json').read_text())['options']
+                            self.assertIs(saved['ignore_eos'], eos)
+                            self.assertIs(saved['self_timed'], dataset == 'timed_trace')
+
+    def test_single_can_skip_tokenizer_for_native_custom_sampler(self):
+        from perf_bench_serve import validate_request_mode
+        parser = argparse.ArgumentParser()
+        register(parser)
+        args = parser.parse_args(['--model', 'mock', '--dataset-name', 'custom',
+                                  '--base-url', 'http://localhost', '--skip-tokenizer-init'])
+        self.assertEqual(validate_request_mode(args, staged=False), 'openai')
+        args.dataset_name = 'random'
+        with self.assertRaisesRegex(ValueError, 'skip-tokenizer-init'):
+            validate_request_mode(args, staged=False)
 
     def test_goodput_and_random_batch_modes(self):
         from perf_bench_serve import prepare_argv_config, run_native
@@ -341,7 +564,7 @@ class NativeBenchmarkTests(unittest.TestCase):
             ('random', '/embeddings', 1, ['e2el:1'], 'goodput'),
         ]
         with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, {
-                'vllm.benchmarks': SimpleNamespace(serve=serve)}), patch('perf_bench_serve.version', return_value='0.11.0'):
+                'vllm.benchmarks': SimpleNamespace(serve=serve)}), patch('perf_bench_serve.version', return_value='0.34.0'):
             for dataset, endpoint, size, goodput, error in cases:
                 opts = dict(model='mock', dataset_name=dataset, base_url='http://localhost/gateway/v1',
                             endpoint=endpoint, random_batch_size=size)
@@ -379,7 +602,7 @@ class NativeBenchmarkTests(unittest.TestCase):
             (embed, None),
         ]
         with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, {
-                'vllm.benchmarks': SimpleNamespace(serve=serve)}), patch('perf_bench_serve.version', return_value='0.11.0'):
+                'vllm.benchmarks': SimpleNamespace(serve=serve)}), patch('perf_bench_serve.version', return_value='0.34.0'):
             for options, error in cases:
                 opts = dict(options, model='mock')
                 argv = [f'--{k.replace("_", "-")}={v}' for k, v in opts.items()]
@@ -402,7 +625,7 @@ class NativeBenchmarkTests(unittest.TestCase):
         benchmarks = ModuleType('vllm.benchmarks')
         benchmarks.serve = SimpleNamespace(add_cli_args=register)
         with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, {'vllm.benchmarks': benchmarks}), \
-                patch('perf_bench_serve.version', return_value='0.11.0'):
+                patch('perf_bench_serve.version', return_value='0.34.0'):
             for suffix in ('?api-version=1', '#fragment', '?', '#'):
                 endpoint = '/v1/chat/completions' + suffix
                 for raw in ({'vllm_bench_serve': dict(model='mock', endpoint=endpoint)},
@@ -438,7 +661,7 @@ class NativeBenchmarkTests(unittest.TestCase):
 
         serve.main = benchmark
         with tempfile.TemporaryDirectory() as folder, patch.dict(sys.modules, {'vllm.benchmarks': benchmarks}), \
-                patch('perf_bench_serve.version', return_value='0.11.0'):
+                patch('perf_bench_serve.version', return_value='0.34.0'):
             root = Path(folder)
             config = root / 'perf.json'
             config.write_text(json.dumps({'vllm_bench_serve': {
@@ -485,6 +708,7 @@ class NativeBenchmarkTests(unittest.TestCase):
                         p.add_argument(flag)
                     p.add_argument('--num-prompts', type=int, default=200)
                 serve.add_cli_args = parser
+                serve.compute_result_filename = lambda *args: 'fixture.json'
                 serve.get_samples = lambda: [] if case == 'empty' else [0,1,2]
                 async def send(*, session, success, **kwargs):
                     await session.post(url='http://127.0.0.1:8000/v1/completions', headers={})
@@ -522,7 +746,7 @@ class NativeBenchmarkTests(unittest.TestCase):
                 if case == 'single_export':
                     config.write_text(json.dumps({'bench':['--model','fixture','--save-result',
                         '--result-dir','metrics','--result-filename','result.json']}))
-                with patch.dict(sys.modules, {'vllm.benchmarks':benchmarks}), patch('perf_bench_serve.version',return_value='0.11.0'):
+                with patch.dict(sys.modules, {'vllm.benchmarks':benchmarks}), patch('perf_bench_serve.version',return_value='0.34.0'):
                     self.assertEqual(main(['--config',str(config),'--output',str(root/'run')]),code)
                 out = next((root/'run').iterdir())
                 summary = json.loads((out/'summary.json').read_text())
@@ -564,7 +788,7 @@ class NativeBenchmarkTests(unittest.TestCase):
         serve = ModuleType('serve')
         benchmarks.serve = serve
         serve.add_cli_args = register
-        with tempfile.TemporaryDirectory() as directory, patch.dict(sys.modules,{'vllm.benchmarks':benchmarks}), patch('perf_bench_serve.version',return_value='0.11.0'):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(sys.modules,{'vllm.benchmarks':benchmarks}), patch('perf_bench_serve.version',return_value='0.34.0'):
             root = Path(directory)
             config = root/'launch.json'
             for i,(dest,filename) in enumerate(((str(root),config.name),('../',config.name),('nested',str(config)),('nested','../../launch.json'))):

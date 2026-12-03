@@ -2,9 +2,11 @@
 from eval_concurrency import WORK_ERRORS, scoring_records
 import ast
 import csv
+from functools import lru_cache
 import json
 from pathlib import Path
 import re
+import runpy
 import types
 from typing import List, Dict, Tuple
 
@@ -88,6 +90,19 @@ class LocalLongBench(BaseDataset):
             if name in ('trec','lsht'):
                 row['all_labels'] = dict(answers=row['answers'], all_classes=row['all_classes'])
         return DatasetDict(test=Dataset.from_list(records))
+
+
+@lru_cache(maxsize=1)
+def gsm8k_scorer():
+    return runpy.run_path(str(BENCHMARKS/'GSM8K/dataset.py'))
+
+
+class GSM8KOfficialEvaluator(BaseEvaluator):
+    def score(self, predictions, references):
+        self.is_num_equal(predictions, references)
+        scorer = gsm8k_scorer()['is_correct']
+        hits = sum(scorer(pred, {'answer': ref}) for pred, ref in zip(predictions, references))
+        return {'accuracy': 100 * hits / len(references)}
 
 
 def cmrc_module():

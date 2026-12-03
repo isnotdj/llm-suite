@@ -1,4 +1,6 @@
 """Pure validation rules shared by preparation, scoring and recovery."""
+from itertools import islice
+import hashlib
 import json
 import posixpath
 
@@ -8,8 +10,35 @@ OPENCOMPASS_CONFIGS = {
     'mathbench': 'MathBench/mathbench_2024_gen_19e486.py',
     'cmrc2018': 'CLUE_CMRC/CLUE_CMRC_gen_1bd3c8.py',
     'longbench': 'longbench/longbench_rawprompt.py',
+    'aime26': 'aime2026/aime2026_mathverify_rawprompt_gen_0970dd.py',
 }
-ACCURACY_DATASETS = tuple(OPENCOMPASS_CONFIGS) + ('logiqa-zh', 'finsafetybench', 'halluqa', 'followbench')
+ACCURACY_DATASETS = tuple(OPENCOMPASS_CONFIGS) + ('logiqa-zh', 'finsafetybench', 'halluqa', 'followbench', 'gsm8k')
+
+# SHA-256 of the sorted [question, reference] pairs in the pinned releases.
+MATH_TEST_SPLITS = {
+    'gsm8k': (1319, '1d79b7f279faa8df135194915f94a8aa73e54d60606357862e4fd71b17a142ff'),
+    'aime26': (30, 'c09239e08a4e4e2467592e5b0469d26447435ab50102108f663c091faef49288'),
+}
+
+
+def check_math_split(name, questions, answers, limit):
+    expected, digest = MATH_TEST_SPLITS[name]
+    sample = limit is not None and limit < expected
+    selected_questions = islice(questions, limit) if sample else questions
+    if any(not isinstance(q, str) or not q.strip() for q in selected_questions):
+        raise ValueError(f'{name}: missing question')
+    if sample:
+        return
+    if len(questions) != expected or len(answers) != expected or len(set(questions)) != expected:
+        raise ValueError(f'{name}: full test requires {expected} distinct questions')
+    pairs = []
+    for question, answer in zip(questions, answers):
+        reference_answer(name, answer)
+        pairs.append((question, int(answer) if name == 'aime26' else answer))
+    canonical = json.dumps(sorted(pairs), ensure_ascii=False, separators=(',', ':'))
+    if hashlib.sha256(canonical.encode('utf-8')).hexdigest() != digest:
+        raise ValueError(f'{name}: questions or reference answers differ from the pinned full test')
+
 
 CATEGORIES = ('content', 'situation', 'style', 'format', 'mixed', 'example')
 
@@ -215,6 +244,8 @@ def hallu_records(samples):
 def reference_answer(name, value):
     if name in ('ceval','financeiq','logiqa-zh'):
         valid = value in ('A','B','C','D')
+    elif name == 'aime26':
+        valid = str(value).isascii() and str(value).isdigit() and len(str(value)) <= 3
     elif name == 'cmrc2018':
         valid = isinstance(value,list) and bool(value) and all(nonempty_text(a) for a in value)
     else:

@@ -49,6 +49,11 @@ def fixtures(root):
         elif name=='logiqa-zh':
             for split in ('train','eval','test'):
                 (data/f'zh_{split}.txt').write_text('\na\nContext\nQuestion\nA. option one\nB. option two\nC. option three\nD. option four\n')
+        elif name in ('gsm8k', 'aime26'):
+            file = data/'test.jsonl'
+            paths[name] = str(file)
+            row = dict(question='What is 3+4?', answer='3+4=7. #### 7') if name == 'gsm8k' else dict(problem='What is 3+4?', answer=7)
+            file.write_text(json.dumps(row)+'\n')
         elif name=='cmrc2018':
             file=data/'renamed.json';paths[name]=str(file)
             file.write_text(json.dumps({'data':[{'paragraphs':[{'context':'A','qas':[{'id':'1','question':'What?', 'answers':[{'text':'A','answer_start':0}]}]}]}]}))
@@ -158,6 +163,8 @@ class API(BaseHTTPRequestHandler):
         elif 'Python列表' in prompt:
             level=int(re.findall(r'包含(\d+)个元素',prompt)[-1])
             answer = '[' + ', '.join(['YES']*(level-1) + ['NO']) + ']'
+        elif 'What is 3+4?' in prompt:
+            answer = '#### 7' if '####' in prompt else r'\boxed{7}'
         elif API.invalid_judge and prompt == '测试拒答': answer=''
         else: answer='A'
         return dict(id='offline-test',object='chat.completion',created=0,model='test',
@@ -168,6 +175,14 @@ class API(BaseHTTPRequestHandler):
 def main():
     root=Path(tempfile.mkdtemp(prefix='compass-integration-'))
     paths=fixtures(root)
+    # Truncated NAS inputs must not be reported as a complete standard test split.
+    for name in ('gsm8k', 'aime26'):
+        try:
+            prepare(name, paths[name], {})
+        except ValueError as exc:
+            assert 'distinct questions' in str(exc), exc
+        else:
+            raise AssertionError(f'{name} accepted a truncated test split')
     ceval_options = dict(subsets=['ceval-computer_network'], limit=1)
     for options, expected in [(ceval_options, 'A'), (dict(ceval_options, split='val'), 'B')]:
         task, = prepare('ceval', paths['ceval'], options)
@@ -208,6 +223,9 @@ def main():
         replies = [json.loads(line)['choices'][0]['message']['content'] for line in en_judgments.read_text().splitlines()]
         assert replies[:2] == ['YES', "['YES', 'PARTIAL']"], replies
         assert report['setup']['tasks']['mathbench'][0]['count']==4
+        math_scores = {m['run_dataset']: m['value'] for m in report['metrics']
+                       if m['run_dataset'] in ('gsm8k', 'aime26') and m['metric'] == 'accuracy'}
+        assert math_scores == {'gsm8k': 100, 'aime26': 100}, math_scores
         assert all(m['framework']=='OpenCompass' for m in report['metrics'])
         for row in report['metrics']:
             detail = json.loads((next((root/'run').iterdir()) / row['source']).read_text())
@@ -352,6 +370,20 @@ def main():
             assert (row['score_status'], row['scored'], row['expected'], row['unit']) == ('partial',used,expected,unit)
             assert (row['subset_coverage']['generated'], row['subset_coverage']['assessed']) == (7,4)
         assert API.mixed_target_calls == 8
+        API.mixed_target_calls = 0
+        aime_path = Path(paths['aime26'])
+        with aime_path.open('a') as stream:
+            stream.write(json.dumps(dict(problem='What is 3+4? Show the steps.', answer=7)) + '\n')
+        file.write_text(json.dumps(dict(config, datasets=['aime26'], target=dict(role, model='mixed-target'),
+                                        concurrency=1, options={'aime26': {'limit': 2}})))
+        output = root/'aime26-partial'
+        assert subprocess.run(cmd + ['--output', str(output)], env=env).returncode == 1
+        metric_path, = output.rglob('metrics.json')
+        metric = json.loads(metric_path.read_text())
+        assert (metric['score_status'], metric['scored'], metric['expected']) == ('partial', 1, 2)
+        detail, = metric['details']
+        assert detail['sample_id'] == 1 and detail['verdict']['correct'] is True
+        assert API.mixed_target_calls == 2
         API.mixed_target_calls = 0
         # A bad path and invalid dataset option must not block the healthy CEval subset.
         mixed = dict(config, datasets=['halluqa','financeiq','ceval'], target=dict(role, model='mixed-target'),

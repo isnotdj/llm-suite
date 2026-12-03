@@ -25,5 +25,11 @@
   },
   {
     "name": "followbench"
+  },
+  {
+    "name": "gsm8k"
+  },
+  {
+    "name": "aime26"
   }
 ]

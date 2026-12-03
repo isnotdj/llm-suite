@@ -31,7 +31,9 @@
     "finsafetybench",
     "financeiq",
     "halluqa",
-    "followbench"
+    "followbench",
+    "gsm8k",
+    "aime26"
   ],
   "options": {
     "finsafetybench": {

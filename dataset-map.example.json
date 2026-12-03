@@ -3,6 +3,8 @@
   "root": "/nas",
   "datasets": {
     "ceval": "a1/ceval-exam",
+    "gsm8k": "gsm8k/test.jsonl",
+    "aime26": "aime26/aime2026.jsonl",
     "logiqa-zh": "b2",
     "mathbench": "c3/mathbench_v1",
     "cmrc2018": "d4/random.json",

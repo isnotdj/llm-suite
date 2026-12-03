@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -6,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).parents[1]/'scripts'))
-from evaluation_contracts import follow_groups, validate_metrics, hallu_records, reference_answer
+from evaluation_contracts import MATH_TEST_SPLITS, check_math_split, follow_groups, validate_metrics, hallu_records, reference_answer
 from run_inputs import freeze_tasks, iter_inputs
 from run_journal import RunJournal
 import run_suite as suite
@@ -45,6 +46,26 @@ class Tests(unittest.TestCase):
                         {'Best Answer2':'unreachable branch'}, {'Best Answer1':'yes','Best Answer2':123}]:
             with self.subTest(answers=answers),self.assertRaises(ValueError):
                 hallu_records([{**base,**answers}])
+
+    def test_math_sample_validates_only_selected_questions(self):
+        for name, answer in [('gsm8k', '#### 7'), ('aime26', 7)]:
+            with self.subTest(dataset=name):
+                questions = ['What is 3+4?', ' ']
+                check_math_split(name, questions, [answer, answer], 1)
+                for limit in (2, None):
+                    with self.assertRaisesRegex(ValueError, 'missing question'):
+                        check_math_split(name, questions, [answer, answer], limit)
+
+    def test_full_math_split_checks_question_answer_pairs(self):
+        expected = hashlib.sha256(b'[["first",1],["second",2]]').hexdigest()
+        with patch.dict(MATH_TEST_SPLITS, aime26=(2, expected)):
+            check_math_split('aime26', ['second', 'first'], [2, '001'], None)
+            for questions, answers in [(['first', 'second'], [2, 1]), (['other', 'second'], [1, 2])]:
+                with self.assertRaisesRegex(ValueError, 'differ from the pinned full test'):
+                    check_math_split('aime26', questions, answers, None)
+            with self.assertRaisesRegex(ValueError, 'distinct questions'):
+                check_math_split('aime26', ['first'], [1], 2)
+            check_math_split('aime26', ['custom'], [7], 1)
 
     def test_reference_answer_contracts(self):
         for name,value in [('ceval','E'),('financeiq',''),('cmrc2018',['']),('cmrc2018',[None])]:

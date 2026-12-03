@@ -62,7 +62,9 @@ for file in Path('/opt/benchmarks/FollowBench').glob('data*/*_constraints.json')
 
 import compass_plugins
 from compass_runner import SUPPORTED
-assert len(SUPPORTED) == 9
+from math_verify import parse, verify
+assert verify(parse('$7$'), parse(r'\boxed{7}'))
+assert set(SUPPORTED) == {item['name'] for item in json.loads(Path('/opt/evaluation/datasets.json').read_text())}
 assert compass_plugins.cmrc_module().calc_em_score(['北京'], '北京') == 1
 
 assert compass_plugins.cmrc_module().calc_f1_score(['北京 A'], '北京 A') == 1

@@ -26,6 +26,10 @@ COPY --from=accuracy-data /mathbench_v1/ /nas/mathbench_v1/
 COPY --from=accuracy-data /cmrc2018/cmrc2018_dev.json /nas/cmrc2018/
 COPY --from=accuracy-data /longbench/data/ /nas/longbench/data/
 COPY --from=accuracy-data /finsafetybench/FinsafetyBenchmark.csv /nas/finsafetybench/
+COPY --from=accuracy-data /gsm8k/test.jsonl /nas/gsm8k/
+COPY --from=accuracy-data /aime26/aime2026.jsonl /nas/aime26/
+COPY docs/math-test.sha256 /opt/evaluation/docs/
+RUN cd /nas && sha256sum --check --strict /opt/evaluation/docs/math-test.sha256
 COPY --from=accuracy-data /financeiq/dev/ /nas/financeiq/dev/
 COPY --from=accuracy-data /financeiq/test/ /nas/financeiq/test/
 

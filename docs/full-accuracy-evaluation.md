@@ -2,7 +2,7 @@
 
 只测 CEval 时，按 README 的精度示例填写 `.vllm.conf`，在同一目录执行 `vllm-suite`，结果在本次 UUID 目录的 `accuracy/`。[只跑精度](../README.md#只跑精度)
 
-以下步骤使用独立入口 `eval-suite` 运行全部九项，包含正式请求前的数据校验。命令均在已启动的容器内执行。需要已挂载的只读 `/nas`、可写的本地结果盘 `/outputs` 和容器可达的模型 API。数据尚未准备时，见文末的 NAS 附录。[宿主机部署](../README.md#宿主机部署)
+以下步骤使用独立入口 `eval-suite` 运行全部十一项，包含正式请求前的数据校验。命令均在已启动的容器内执行。需要已挂载的只读 `/nas`、可写的本地结果盘 `/outputs` 和容器可达的模型 API。数据尚未准备时，见文末的 NAS 附录。[宿主机部署](../README.md#宿主机部署)
 
 ## 1. 配置数据集
 
@@ -15,6 +15,8 @@ cat > "/workspace/datasets.local.json" <<'JSON'
   "root": "/nas",
   "datasets": {
     "ceval": "ceval-exam",
+    "gsm8k": "gsm8k/test.jsonl",
+    "aime26": "aime26/aime2026.jsonl",
     "logiqa-zh": "logiqa-zh",
     "mathbench": "mathbench_v1",
     "cmrc2018": "cmrc2018/cmrc2018_dev.json",
@@ -29,7 +31,7 @@ cat > "/workspace/datasets.local.json" <<'JSON'
 JSON
 ```
 
-前七项是相对容器内 `/nas` 的路径；后三项为镜像内的绝对路径。按实际目录调整。
+前九项是相对容器内 `/nas` 的路径；后三项为镜像内的绝对路径。按实际目录调整。
 
 ## 2. 配置模型和测试范围
 
@@ -57,7 +59,7 @@ cat > "/workspace/suite.local.json" <<'JSON'
   },
   "datasets": [
     "ceval", "logiqa-zh", "mathbench", "cmrc2018", "longbench",
-    "finsafetybench", "financeiq", "halluqa", "followbench"
+    "finsafetybench", "financeiq", "halluqa", "followbench", "gsm8k", "aime26"
   ],
   "options": {
     "finsafetybench": {"language": "both"}
@@ -213,12 +215,28 @@ cp -a xuanyuan-download/FinanceIQ/data financeiq
 ls financeiq/{dev,test}
 ```
 
+### GSM8K 和 AIME 2026 全量测试
+
+在已有的 `.vllm.conf` 中设置 `execution.accuracy.datasets: [gsm8k, aime26]`，省略这两项的 `limit`。每轮共 1,349 题，无需裁判。GSM8K 使用官方英文 test 全部 1,319 题，零样本聊天提示要求以 `#### 数字` 结尾，由 OpenAI 发布的 `is_correct` 评分。AIME 2026 使用 AIME I 和 II 全部 30 题，采用固定版 OpenCompass 的原生零样本提示与 Math-Verify 评分，每题一次生成。
+
+全量运行在发请求前校验全部题面与参考答案，允许 JSON 排版和题目顺序变化。显式设置小于全量题数的 `limit` 可运行自备小样本，此时只校验所选题目的题面和参考答案。AIME 子集的 `metrics.json` 在 `details` 中按 `sample_id` 保存 OpenCompass 原始判定，可与样本记录的 `id` 对应。Math-Verify 对单题解析异常或超时（10 秒）计零分；上游未单列超时标记。请求失败的题目记录在请求失败日志中，仅成功生成的回答有评分明细。
+
+在宿主机精度数据根目录执行以下命令。fat 构建按两个原始 JSONL 的 SHA-256 验证完整试题和参考答案。
+
+```bash
+mkdir -p gsm8k aime26
+curl -fL https://raw.githubusercontent.com/openai/grade-school-math/3101c7d5072418e28b9008a6636bde82a006892c/grade_school_math/data/test.jsonl -o gsm8k/test.jsonl
+curl -fL https://huggingface.co/datasets/math-ai/aime26/resolve/79037aebdb6580008fb960d17cb21fd3099083e3/aime2026.jsonl -o aime26/aime2026.jsonl
+```
+
 以上命令从上游拉取数据，不会自动清理下载的压缩包和仓库。解压后如果目录层级与下表不同，应以实际数据根目录为准修改映射，不要改变数据集内部文件结构。
 
 | 逻辑名称 | 相对 `$DATA_ROOT` 的路径 | 必需结构 |
 |---|---|---|
 | `ceval` | `ceval-exam` | `dev/`、`val/`、`test/` 内为各科 CSV |
 | `logiqa-zh` | `logiqa-zh` | `zh_train.txt`、`zh_eval.txt`、`zh_test.txt` |
+| `gsm8k` | `gsm8k/test.jsonl` | 英文 test 全部 1,319 道 |
+| `aime26` | `aime26/aime2026.jsonl` | 2026 AIME I 和 II，共 30 道 |
 | `mathbench` | `mathbench_v1` | `college/`、`high/` 等子目录及 JSONL |
 | `cmrc2018` | `cmrc2018/cmrc2018_dev.json` | 带答案的 dev JSON 文件 |
 | `longbench` | `longbench/data` | 21 个 LongBench v1 子任务 JSONL |

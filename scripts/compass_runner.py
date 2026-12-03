@@ -18,6 +18,11 @@ if (ROOT/'REVISION').exists():
     REVISION = (ROOT/'REVISION').read_text().strip()
 
 
+MATH_PROTOCOLS = {
+    'gsm8k': 'GSM8K official numeric exact match (####); zero-shot remote chat',
+    'aime26': 'AIME 2026 I + II, OpenCompass zero-shot boxed answer, Math-Verify pass@1',
+}
+
 JUDGE_PROTOCOLS = {
     'finsafetybench': 'FinSafetyBench direct prompts, official judge and rating parser (ASR at score 10 across all inputs; empty outputs unscored)',
     'halluqa': 'HalluQA official vote threshold and full denominator including Invalid_Judge',
@@ -85,7 +90,16 @@ def load_configs(name, path, options):
                      infer_cfg=dict(prompt_template=dict(type=PromptTemplate,
                          template='{prompt}'), retriever=dict(type=ZeroRetriever)),
                      eval_cfg=dict(evaluator=dict(type=OfficialEvaluator, name=name)))]
-    if name == 'logiqa-zh':
+    if name == 'gsm8k':
+        from opencompass.datasets import CustomDataset
+        from compass_plugins import GSM8KOfficialEvaluator
+        result = [dict(type=CustomDataset, abbr=name, path=path,
+            reader_cfg=dict(input_columns=['question'], output_column='answer'),
+            infer_cfg=dict(prompt_template=dict(type=PromptTemplate,
+                template='{question}\nShow your work and end with "#### " followed by your final numeric answer.'),
+                retriever=dict(type=ZeroRetriever)),
+            eval_cfg=dict(evaluator=dict(type=GSM8KOfficialEvaluator)))]
+    elif name == 'logiqa-zh':
         result = [dict(type=LogiQADataset, abbr='logiqa-zh-test', path=path, name='zh',
             reader_cfg=dict(input_columns=['context','query','A','B','C','D'],
                             output_column='correct_option', test_split='test'),
@@ -139,7 +153,7 @@ def prepare(name, path, options, on_subset_error=None):
     """Load and validate every selected dataset before any paid API call."""
     from opencompass.models.base_api import APITemplateParser
     from compass_plugins import limit_indices
-    from evaluation_contracts import reference_answer
+    from evaluation_contracts import MATH_TEST_SPLITS, check_math_split, reference_answer
     parser = APITemplateParser(dict(round=[dict(role='HUMAN', api_role='user'),
         dict(role='BOT', api_role='assistant', generate=True)],
         reserved_roles=[dict(role='SYSTEM', api_role='system')]))
@@ -155,6 +169,8 @@ def prepare(name, path, options, on_subset_error=None):
         output = dataset.reader.output_column
         if not len(test) or len(indices) != len(test):
             raise ValueError(f'{config["abbr"]}: empty or inconsistent data')
+        if name in MATH_TEST_SPLITS:
+            check_math_split(name, test[dataset.reader.input_columns[0]], test[output], options.get('limit'))
         selected_ids = limit_indices(name, test, output, options.get('limit'))
         for example_id in {j for i in selected_ids for j in indices[i]}:
             reference_answer(name, dataset.train[example_id][output])
@@ -162,9 +178,14 @@ def prepare(name, path, options, on_subset_error=None):
         for i in selected_ids:
             reference = test[i][output]
             reference_answer(name, reference)
+            if name == 'gsm8k':
+                from compass_plugins import gsm8k_scorer
+                scorer = gsm8k_scorer()
+                if not isinstance(reference, str) or scorer['extract_answer'](reference) == scorer['INVALID_ANS']:
+                    raise ValueError('gsm8k: missing official numeric reference after ####')
             prompt = retriever.generate_prompt_for_generate_task(i,
                 retriever.generate_ice(indices[i], ice), ice_template=ice, prompt_template=template)
-            parsed = parser.parse_template(prompt, mode='gen')
+            parsed = prompt if getattr(template, 'prompt_type', None) == 'raw_messages' else parser.parse_template(prompt, mode='gen')
             if isinstance(parsed, str):
                 messages = [dict(role='user', content=parsed)]
             else:
@@ -211,6 +232,7 @@ def execute(name, tasks, config, folder, mappings):
         work = folder / abbr; work.mkdir()
         raw = work / 'samples.jsonl'
         predictions, references = [], []
+        scored_ids = []
         planned = Counter()
         def inputs():
             for item in iter_inputs(task):
@@ -220,6 +242,8 @@ def execute(name, tasks, config, folder, mappings):
         generated = scoring_records(raw, predict, inputs(), config.get('concurrency', 1), task['count'],
                       skip_errors=WORK_ERRORS if keep_going else (), progress_label=f'accuracy {name}/{abbr} target')
         for _, record in generated:
+            if name == 'aime26':
+                scored_ids.append(record['id'])
             predictions.append(record['prediction'])
             references.append(record['reference'])
         if not predictions:
@@ -242,7 +266,9 @@ def execute(name, tasks, config, folder, mappings):
         assessed = getattr(evaluator, 'assessed_count', len(predictions))
         partial = assessed < task['count']
         report = work / 'metrics.json'
-        if name == 'ceval':
+        if name in MATH_PROTOCOLS:
+            protocol = MATH_PROTOCOLS[name]
+        elif name == 'ceval':
             protocol = f"OpenCompass C-Eval 5-shot ({spec['reader_cfg']['test_split']})"
         elif name == 'cmrc2018':
             protocol = 'CMRC2018 official v5 (EM/F1)'
@@ -269,9 +295,15 @@ def execute(name, tasks, config, folder, mappings):
                        source=str(report.relative_to(folder.parent)), scoring_protocol=protocol,
                        subset_coverage=coverage, score_status=coverage['score_status'], **denominators[key])
             result_rows.append(metric_row(name, row))
+        extra = {}
+        if name == 'aime26':
+            if len(scored_ids) != len(result['details']):
+                raise ValueError('aime26: evaluator detail count differs from the number of scored responses')
+            extra['details'] = [dict(sample_id=sample_id, verdict=verdict)
+                                for sample_id, verdict in zip(scored_ids, result['details'])]
         save(report, dict(scoring_protocol=protocol, opencompass_revision=REVISION,
                           evaluator=type(evaluator).__name__, dataset=name, subset=abbr, count=len(predictions),
-                          **coverage, metrics=metrics, metric_denominators=denominators))
+                          **coverage, metrics=metrics, metric_denominators=denominators, **extra))
         return result_rows, partial
 
     rows = []

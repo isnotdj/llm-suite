@@ -79,6 +79,9 @@ RUN mkdir -p /opt/benchmarks /opt/data /data /cache /workspace /outputs \
     && mkdir -p /opt/benchmarks/CMRC2018 /opt/benchmarks/FinSafetyBench \
     && curl -fL --retry 3 https://raw.githubusercontent.com/ymcui/cmrc2018/c0eb1b6ba219847457e6af3180da722bbeb656af/squad-style-data/cmrc2018_evaluate.py -o /opt/benchmarks/CMRC2018/official.py \
     && curl -fL --retry 3 https://raw.githubusercontent.com/sustech-nlp/FinSafetyBench/8dcdf791ac2be782d72f31d4f8e8ad44be54b6f5/judge.py -o /opt/benchmarks/FinSafetyBench/judge.py \
+    && mkdir -p /opt/benchmarks/GSM8K \
+    && curl -fL --retry 3 https://raw.githubusercontent.com/openai/grade-school-math/3101c7d5072418e28b9008a6636bde82a006892c/grade_school_math/dataset.py -o /opt/benchmarks/GSM8K/dataset.py \
+    && curl -fL --retry 3 https://raw.githubusercontent.com/openai/grade-school-math/3101c7d5072418e28b9008a6636bde82a006892c/LICENSE -o /opt/benchmarks/GSM8K/LICENSE \
     && python -m pip freeze > /opt/evaluation/requirements.resolved.txt
 
 WORKDIR /workspace

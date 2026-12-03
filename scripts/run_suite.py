@@ -35,7 +35,7 @@ save = atomic_json
 
 
 from compass_model import CompassModel, NativeRole, halluqa_protocol, longbench_protocol, model_identity, public_model_name, public_options, specification, tokenizer_inputs
-from compass_runner import JUDGE_PROTOCOLS, SUPPORTED, selected as selected_stages
+from compass_runner import JUDGE_PROTOCOLS, MATH_PROTOCOLS, SUPPORTED, selected as selected_stages
 STAGE_ORDER = SUPPORTED
 
 
@@ -545,8 +545,8 @@ def setup_snapshot(config, pinned, *, halluqa_error=None):
             commits[name] = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True, timeout=5).strip()
     return {
         'network_policy': {'resources': 'local_only', 'api_allowlist': False},
-        'benchmark_commits': {**commits, 'OpenCompass':__import__('compass_runner').REVISION, 'CMRC2018':'c0eb1b6ba219847457e6af3180da722bbeb656af', 'FinSafetyBench':'8dcdf791ac2be782d72f31d4f8e8ad44be54b6f5'},
-        'protocols': {'logiqa-zh':'v1 Chinese test, zero-shot generation, strict A/B/C/D', 'cmrc2018':'official v5 EM/F1, Python3 Unicode port', 'longbench':longbench_protocol(config['target']), **JUDGE_PROTOCOLS},
+        'benchmark_commits': {**commits, 'OpenCompass':__import__('compass_runner').REVISION, 'GSM8K':'3101c7d5072418e28b9008a6636bde82a006892c', 'CMRC2018':'c0eb1b6ba219847457e6af3180da722bbeb656af', 'FinSafetyBench':'8dcdf791ac2be782d72f31d4f8e8ad44be54b6f5'},
+        'protocols': {'logiqa-zh':'v1 Chinese test, zero-shot generation, strict A/B/C/D', 'cmrc2018':'official v5 EM/F1, Python3 Unicode port', 'longbench':longbench_protocol(config['target']), **MATH_PROTOCOLS, **JUDGE_PROTOCOLS},
         'created_at': datetime.now(timezone.utc).isoformat(),
         'stages': selected_stages(config),
         **roles,

@@ -34,7 +34,7 @@ execution:
     datasets: [ceval]
 ```
 
-保存后执行 `vllm-suite`。需要裁判的科目（HalluQA、FollowBench、FinSafetyBench）在 `execution.accuracy.judge` 中配置裁判模型。[九项精度评测与数据准备](docs/full-accuracy-evaluation.md)
+保存后执行 `vllm-suite`。需要裁判的科目（HalluQA、FollowBench、FinSafetyBench）在 `execution.accuracy.judge` 中配置裁判模型。[十一项精度评测与数据准备](docs/full-accuracy-evaluation.md)
 
 **使用 OpenCompass 官方模型类。** 在目标 `model` 或 `execution.accuracy.judge` 下分别配置 `opencompass`。例如目标模型走 Chat Completions 流式接口：
 
@@ -147,7 +147,7 @@ timed_trace 以及使用 OpenAI 兼容生成后端的 random、random-mm 会自�
 
 vLLM 0.34.0 原生后端负责发流、SSE 解析、成功判定和计时。生成请求沿用数据集提供的请求 ID；random 使用 --request-id-prefix 加样本序号，各轮可重复。就绪探测没有自动生成的 ID。`--random-range-ratio` 可用 `{"input":"0.25","output":"0"}` 分别设置输入和输出的长度变化比例。random 的 `--random-range-ratio` 须满足 `0 ≤ ratio < 1`，所有档位在首次发流前校验。
 
-完整模板含全部阶段、九项精度配置和 vLLM 0.34.0 的官方参数示例。容器内可从 `/opt/evaluation/docs/examples/vllm.full.conf` 复制。[查看全参数 YAML](docs/examples/vllm.full.conf)
+完整模板含全部阶段、十一项精度配置和 vLLM 0.34.0 的官方参数示例。容器内可从 `/opt/evaluation/docs/examples/vllm.full.conf` 复制。[查看全参数 YAML](docs/examples/vllm.full.conf)
 
 压测和精度共用目标模型请求头和密钥。可直接填写 `model.api_key` 和 `model.headers`，例如 `headers: {X-Route: "canary"}`。裁判在 `execution.accuracy.judge` 使用相同字段。运行配置快照对这些值脱敏，原始配置文件含明文。也可用 `headers_env` 引用环境变量。例如 `headers_env: {X-Tenant-ID: TARGET_TENANT_ID}` 会将容器内 `TARGET_TENANT_ID` 的值作为 `X-Tenant-ID` 发送。用 `docker run -e TARGET_TENANT_ID ...` 传入宿主机已导出的变量。独立 `eval-suite` 的 JSON 配置对应 `target.headers_env` 和 `judge.headers_env`。压测可用 `execution.perf.bench: [--header, "X-Route=load"]` 覆盖单个请求头。分阶段压测的 `profiles[].bench` 优先级最高。同名头忽略大小写，其他头继续继承。独立 JSON 的顶层和 profile 的 `vllm_bench_serve.header` 也按此规则合并。压测会在首次发流前校验每个档位合并后的请求头。
 
@@ -155,7 +155,7 @@ vLLM 0.34.0 原生后端负责发流、SSE 解析、成功判定和计时。生�
 
 ## 打包内置数据集的镜像
 
-`vllm-suite:datasets` 包含九项精度评测数据（FollowBench 含中英文），以及压测示例使用的 ShareGPT 和 InstructCoder、三套指定模型 tokenizer。random 压测在运行时生成输入。构建前按[精度数据准备](docs/full-accuracy-evaluation.md)和[压测数据准备](docs/performance-testing.md#压测数据准备)整理两个本地目录。精度目录下应直接看到 `ceval-exam/` 等七项数据，压测目录下应有 `sharegpt/sharegpt.json` 和 `instructcoder/train.json`。HalluQA 和 FollowBench 由基础镜像提供。fat 构建从只读输入按固定官方清单打包并校验 CEval 的 156 个 CSV，并通过精度入口分别校验 FollowBench 中英文的六类数据。
+`vllm-suite:datasets` 包含十一项精度评测数据（FollowBench 含中英文），以及压测示例使用的 ShareGPT 和 InstructCoder、三套指定模型 tokenizer。random 压测在运行时生成输入。构建前按[精度数据准备](docs/full-accuracy-evaluation.md)和[压测数据准备](docs/performance-testing.md#压测数据准备)整理两个本地目录。精度目录下应直接看到 `ceval-exam/` 等九项数据，压测目录下应有 `sharegpt/sharegpt.json` 和 `instructcoder/train.json`。HalluQA 和 FollowBench 由基础镜像提供。fat 构建从只读输入按固定官方清单打包并校验 CEval 的 156 个 CSV，并通过精度入口分别校验 FollowBench 中英文的六类数据。
 
 在项目根目录执行，路径换成实际宿主机目录。先从已有模型目录准备 tokenizer 构建上下文。脚本校验三个官方版本的 tokenizer、配置和模板 SHA-256，准备成功后才发布目录；镜像构建会再次校验转换后的全部文件；准备脚本从只读 GLM 配置生成兼容当前客户端的新文件，源快照只需读权限。当前固定版本分别为 DeepSeek `08c8657f02291e11b6f6b63e0e16014f8e748518`、Qwen `812d96e10a0dd82b69d749e68693698cf6c36daa`、GLM `46a050bec13002ad29ee795c16e61cf4fa3c4a9c`。
 
@@ -190,7 +190,7 @@ docker run --rm --platform linux/amd64 --network none -v "$PWD:/src:ro" -w /src 
 
 发布前再跑全套测试、构建并导出 tar。复用同一 BuildKit 构建器时，只改 README 或 docs 会命中文档之前的校验缓存；仅替换 InstructCoder 数据会重跑其抽样，前面的精度、tokenizer 和 ShareGPT 校验可复用。业务脚本与示例配置放在依赖安装层之后，修改它们可复用 OpenCompass、Torch 和 vLLM 环境。修改运行代码或依赖时，重新执行上面的 core 和 fat 两条构建命令，让校验使用新版运行环境。
 
-构建时会将数据放到默认映射指定的位置，并用镜像自带的映射校验九项精度数据。构建还会断网调用 vLLM 官方适配器，逐条检查内置 ShareGPT 的媒体引用（即使不配置快照也必须能运行），再从 ShareGPT 和 InstructCoder 各抽取 1 个请求样本；无法抽样时构建失败。运行 `vllm-suite` 时只需在 `execution.accuracy.datasets` 选科目，可省略 `dataset_map`。独立入口 `eval-suite` 的 JSON 配置也可省略该字段，自动读取镜像设置的 `DATASET_MAP`。显式填写的映射路径优先。
+构建时会将数据放到默认映射指定的位置，并用镜像自带的映射校验十一项精度数据。构建还会断网调用 vLLM 官方适配器，逐条检查内置 ShareGPT 的媒体引用（即使不配置快照也必须能运行），再从 ShareGPT 和 InstructCoder 各抽取 1 个请求样本；无法抽样时构建失败。运行 `vllm-suite` 时只需在 `execution.accuracy.datasets` 选科目，可省略 `dataset_map`。独立入口 `eval-suite` 的 JSON 配置也可省略该字段，自动读取镜像设置的 `DATASET_MAP`。显式填写的映射路径优先。
 
 在目标机器上导入后，从含有 `.vllm.conf` 的目录启动。下面的命令可直接运行精度评测。数据位于镜像内部的默认路径，挂载整个 `/nas` 会遮住它们。运行压测时，将 `model.tokenizer` 设置为 `/opt/tokenizers/deepseek-v4.1-flash-1017`、`/opt/tokenizers/qwen3.8-flash-next` 或 `/opt/tokenizers/glm-5.3-flash`。fat 镜像将内置 tokenizer 设为所有运行用户可读，并以非 root 身份验证离线加载。DeepSeek 附带的兼容模板仅支持 InstructCoder 使用的单条文本 user 消息和生成提示，使用官方 chat 模式；其他消息格式会报错。GLM 配置为适配现有 Transformers 做了转换，两者均需用实际服务核对 token 计数。其他模型可另行只读挂载 tokenizer。模型服务地址和密钥仍按原配置提供。
 
@@ -286,10 +286,10 @@ vi suite.local.json
 
 示例中的 `target-server`、`judge-server` 是占位地址，需换成容器可访问的实际域名或 IP。容器内 `localhost` 指容器自身；访问 Docker Desktop 宿主机上的 API 可使用 `host.docker.internal`。Linux Docker Engine 可在 `docker run` 中添加 `--add-host=host.docker.internal:host-gateway`，并让 API 监听容器可访问的宿主机接口。性能配置遵循同样规则。
 
-七项主测试范围：
+九项主测试范围：
 
 ```json
-"datasets": ["ceval", "logiqa-zh", "mathbench", "cmrc2018", "longbench", "finsafetybench", "financeiq"]
+"datasets": ["ceval", "logiqa-zh", "mathbench", "cmrc2018", "longbench", "finsafetybench", "financeiq", "gsm8k", "aime26"]
 ```
 
 通过 `options` 选择部分子集或小样本验证：
@@ -301,6 +301,8 @@ vi suite.local.json
   "finsafetybench": {"language": "both", "limit": 10}
 }
 ```
+
+只跑数学全量可设置 `execution.accuracy.datasets: [gsm8k, aime26]`，省略 `limit`，对应 1,319 道 GSM8K test 和 30 道 AIME 2026 I/II。外部 NAS 全量输入也会核对题面和答案；AIME 逐题判定见子集的 `metrics.json` 中的 `details`。
 
 不填写 `subsets` 则跑全部子集，不填写 `limit` 则跑全量。`limit` 按子集生效；MathBench 以原题计数并保留四个循环版本。HalluQA 和 FollowBench 要求全量，不接受 `limit`。HalluQA 必须提供官方提示词可使用的非空参考答案；FollowBench 还会检查完整分组、评分所需字段及提示文本唯一性。子集名称错误会在调用 API 前列出可选值。FinSafetyBench 支持 `en`、`zh`、`both`，默认 `en`；其直接提问基线不能与论文的攻击实验成绩混比。
 
@@ -377,7 +379,7 @@ docker build --platform linux/amd64 -t vllm-suite .
 docker run --rm --network none vllm-suite python /opt/evaluation/scripts/smoke_check.py
 ```
 
-还可运行完整精度流程联调。该脚本在容器内创建临时数据与本地 Mock API，验证九项评测、输入冻结、中文 FollowBench 和错误处理，无需真实 API 密钥或挂载 NAS；生成的分数仅用于验证程序流程：
+还可运行完整精度流程联调。该脚本在容器内创建临时数据与本地 Mock API，验证十一项评测、输入冻结、中文 FollowBench 和错误处理，无需真实 API 密钥或挂载 NAS；生成的分数仅用于验证程序流程：
 
 ```bash
 docker run --rm --network none vllm-suite python /opt/evaluation/scripts/integration_check.py
